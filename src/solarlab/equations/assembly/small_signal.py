@@ -1119,7 +1119,11 @@ class AssembledIodineSmallSignal1D:
             j_csc = c_prob.jacobian(self.operating_state.u)
             k_csc = lil_matrix(self.storage_jacobian.shape, dtype=np.float64).tocsc()
             slices = device.chem_slices
-            if device.is_unreactive_limit:
+            if device.has_dynamic_vacancy_generation:
+                constraint_rows["net_stoichiometry"] = (
+                    int(slices[IODIDE].start) + self.inventory_node
+                )
+            elif device.is_unreactive_limit:
                 for sp, sl in slices.items():
                     if sp != IODIDE_VACANCY:
                         constraint_rows[sp] = int(sl.start) + self.inventory_node
@@ -1127,7 +1131,7 @@ class AssembledIodineSmallSignal1D:
                 constraint_rows["iodine_total"] = (
                     int(slices[IODIDE].start) + self.inventory_node
                 )
-            if device.has_mobile_vacancy:
+            if device.has_mobile_vacancy and not device.has_dynamic_vacancy_generation:
                 assert device.vacancy_diffusivity_faces_m2_s is not None
                 vac_sl = slices[IODIDE_VACANCY]
                 if np.all(device.vacancy_diffusivity_faces_m2_s == 0.0):

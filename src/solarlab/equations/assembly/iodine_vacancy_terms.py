@@ -49,6 +49,9 @@ from solarlab.physics.chemistry import SpeciesCoordinateMap, species_sg_face_flu
 __all__ = [
     "IODIDE_VACANCY",
     "VACANCY_MASS_FIELD",
+    "IodineNetStoichiometryTerm",
+    "IodineVacancyChemReactionTerm",
+    "IodineVacancyHoleReactionTerm",
     "IodineVacancyInventoryTerm",
     "IodineVacancyProfileTerm",
     "IodineVacancySpaceChargeTerm",
@@ -60,11 +63,17 @@ Q = ELEMENTARY_CHARGE_C
 NODES: Final = "nodes"
 CHEM_NODES: Final = "chem"
 POTENTIAL: Final = "potential"
+ELECTRON: Final = "electron"
+HOLE: Final = "hole"
+IODIDE: Final = "iodide"
+IODINE_ATOM: Final = "iodine_atom"
+IODINE_MOLECULE: Final = "iodine_molecule"
 IODIDE_VACANCY: Final = "iodide_vacancy"
 VACANCY_MASS_FIELD: Final = "mass:iodide_vacancy"
 
 CHARGE_UNIT = COULOMB / VOLUME
 FLUX_UNIT = PARTICLE / (AREA * SECOND)
+SOURCE_UNIT = PARTICLE / (VOLUME * SECOND)
 DENSITY_UNIT = PARTICLE / VOLUME
 TERM_SCHEMA = "solarlab.iodine_vacancy.terms.v1"
 
@@ -293,5 +302,197 @@ class IodineVacancyProfileTerm:
         return {
             IODIDE_VACANCY: LocalValue(
                 diff, {IODIDE_VACANCY: state.field(VACANCY_MASS_FIELD)}
+            )
+        }
+
+
+def _carrier_chain_tangents(
+    dn_coeff: Vector,
+    dp_coeff: Vector,
+    n: Vector,
+    p: Vector,
+    thermal_V: float,
+) -> tuple[Vector, Vector, Vector]:
+    """Chain rule from ``(d/dn, d/dp)`` to ``(d/dphi, d/dzn, d/dzp)``."""
+    t_zn = dn_coeff * n
+    t_zp = -dp_coeff * p
+    t_phi = (t_zn + t_zp) / thermal_V
+    return t_phi, t_zn, t_zp
+
+
+@dataclass(frozen=True)
+class IodineVacancyChemReactionTerm:
+    """M2 bulk Frenkel (``R_f``) and hole-oxidation (``R_g``) sources on ``chem``."""
+
+    chem_node_indices: NDArray[np.intp]
+    thermal_voltage_V: float
+    binding_identity: str
+    id: str = "chem.vacancy_reactions"
+    kind: str = CELL_SOURCE
+    support: str = CHEM_NODES
+    equations: tuple[str, ...] = (IODIDE, IODINE_ATOM, IODIDE_VACANCY)
+    dependencies: tuple[str, ...] = (
+        POTENTIAL,
+        ELECTRON,
+        HOLE,
+        IODIDE,
+        IODINE_ATOM,
+        IODIDE_VACANCY,
+    )
+    unit: Unit = SOURCE_UNIT
+    port: str | None = None
+
+    @property
+    def identity(self) -> str:
+        return _identity(self.id, self.binding_identity)
+
+    def evaluate(
+        self, state: EvaluationState, *, derivatives: bool
+    ) -> Mapping[str, TermValue]:
+        sources = state.field("vac_rxn:sources")
+        if not derivatives:
+            return {
+                IODIDE: LocalValue(sources[2]),
+                IODINE_ATOM: LocalValue(sources[3]),
+                IODIDE_VACANCY: LocalValue(sources[5]),
+            }
+        ds = state.field("vac_rxn:dsources")
+        idx = self.chem_node_indices
+        n_chem = state.field("electron_density_m3")[idx]
+        p_chem = state.field("hole_density_m3")[idx]
+        vt = self.thermal_voltage_V
+        mm = state.field("mass:iodide")
+        m0 = state.field("mass:iodine_atom")
+        mv = state.field(VACANCY_MASS_FIELD)
+
+        out: dict[str, TermValue] = {}
+        for sp_row, block in (
+            (2, IODIDE),
+            (3, IODINE_ATOM),
+            (5, IODIDE_VACANCY),
+        ):
+            t_phi, t_zn, t_zp = _carrier_chain_tangents(
+                ds[sp_row, 0], ds[sp_row, 1], n_chem, p_chem, vt
+            )
+            tangents: dict[str, Contribution] = {
+                POTENTIAL: t_phi,
+                ELECTRON: t_zn,
+                HOLE: t_zp,
+                IODIDE: ds[sp_row, 2] * mm,
+                IODINE_ATOM: ds[sp_row, 3] * m0,
+                IODIDE_VACANCY: ds[sp_row, 5] * mv,
+            }
+            out[block] = LocalValue(sources[sp_row], tangents)
+        return out
+
+
+@dataclass(frozen=True)
+class IodineVacancyHoleReactionTerm:
+    """M2 hole consumption ``-R_g`` from lattice-iodine oxidation on ``nodes``."""
+
+    node_count: int
+    chem_node_indices: NDArray[np.intp]
+    thermal_voltage_V: float
+    binding_identity: str
+    id: str = "hole.vacancy_reactions"
+    kind: str = CELL_SOURCE
+    support: str = NODES
+    equations: tuple[str, ...] = (HOLE,)
+    dependencies: tuple[str, ...] = (POTENTIAL, HOLE, IODINE_ATOM, IODIDE_VACANCY)
+    unit: Unit = SOURCE_UNIT
+    port: str | None = None
+
+    @property
+    def identity(self) -> str:
+        return _identity(self.id, self.binding_identity)
+
+    def evaluate(
+        self, state: EvaluationState, *, derivatives: bool
+    ) -> Mapping[str, TermValue]:
+        n_total = self.node_count
+        idx = self.chem_node_indices
+        ratio = state.embedding_ratio(CHEM_NODES)
+        sources = state.field("vac_rxn:sources")
+        s_p: NDArray[np.float64] = np.zeros(n_total, dtype=np.float64)
+        s_p[idx] = ratio * sources[1]
+        if not derivatives:
+            return {HOLE: LocalValue(s_p)}
+
+        ds = state.field("vac_rxn:dsources")
+        p_chem = state.field("hole_density_m3")[idx]
+        vt = self.thermal_voltage_V
+        m0 = state.field("mass:iodine_atom")
+        mv = state.field(VACANCY_MASS_FIELD)
+        t_zp_c = -ds[1, 1] * p_chem
+        t_phi_c = t_zp_c / vt
+
+        tangents: dict[str, Contribution] = {}
+        for dep, chem_tan in (
+            (POTENTIAL, t_phi_c),
+            (HOLE, t_zp_c),
+            (IODINE_ATOM, ds[1, 3] * m0),
+            (IODIDE_VACANCY, ds[1, 5] * mv),
+        ):
+            full: NDArray[np.float64] = np.zeros(n_total, dtype=np.float64)
+            full[idx] = ratio * chem_tan
+            tangents[dep] = full
+        return {HOLE: LocalValue(s_p, tangents)}
+
+
+@dataclass(frozen=True)
+class IodineNetStoichiometryTerm:
+    """M2 closed-domain signed net-stoichiometry constraint ``int(c_-+c_0+2c_2-c_V)``."""
+
+    reference_net_stoichiometry_m3: Vector
+    binding_identity: str
+    id: str = "chem.net_stoichiometry_inventory"
+    kind: str = CONSTRAINT
+    support: str = CHEM_NODES
+    equations: tuple[str, ...] = (IODIDE,)
+    dependencies: tuple[str, ...] = (
+        IODIDE,
+        IODINE_ATOM,
+        IODINE_MOLECULE,
+        IODIDE_VACANCY,
+    )
+    unit: Unit = DENSITY_UNIT
+    port: str | None = None
+    measure: str = "cell"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "reference_net_stoichiometry_m3",
+            frozen_array(self.reference_net_stoichiometry_m3),
+        )
+
+    @property
+    def identity(self) -> str:
+        return _identity(self.id, self.binding_identity)
+
+    def evaluate(
+        self, state: EvaluationState, *, derivatives: bool
+    ) -> Mapping[str, TermValue]:
+        cm = state.field(IODIDE)
+        c0 = state.field(IODINE_ATOM)
+        c2 = state.field(IODINE_MOLECULE)
+        cv = state.field(IODIDE_VACANCY)
+        summand = cm + c0 + 2.0 * c2 - cv
+        if not derivatives:
+            return {
+                IODIDE: ReductionValue(
+                    summand, reference=self.reference_net_stoichiometry_m3
+                )
+            }
+        return {
+            IODIDE: ReductionValue(
+                summand,
+                tangents={
+                    IODIDE: state.field("mass:iodide"),
+                    IODINE_ATOM: state.field("mass:iodine_atom"),
+                    IODINE_MOLECULE: 2.0 * state.field("mass:iodine_molecule"),
+                    IODIDE_VACANCY: -state.field(VACANCY_MASS_FIELD),
+                },
+                reference=self.reference_net_stoichiometry_m3,
             )
         }

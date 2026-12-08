@@ -54,6 +54,9 @@ from solarlab.equations.assembly.classical_1d import (
 from solarlab.equations.assembly.iodine_vacancy_terms import (
     IODIDE_VACANCY,
     VACANCY_MASS_FIELD,
+    IodineNetStoichiometryTerm,
+    IodineVacancyChemReactionTerm,
+    IodineVacancyHoleReactionTerm,
     IodineVacancyInventoryTerm,
     IodineVacancyProfileTerm,
     IodineVacancySpaceChargeTerm,
@@ -93,6 +96,9 @@ from solarlab.equations.iodine_1d import (
 from solarlab.physics.chemistry import (
     evaluate_iodine_kinetics,
     species_sg_face_flux,
+)
+from solarlab.physics.chemistry.iodine_kinetics import (
+    evaluate_vacancy_generation_channels,
 )
 from solarlab.physics.contacts.exchange import CarrierExchangeChannel
 from solarlab.physics.electrostatics import contact_displacement
@@ -216,6 +222,17 @@ class IodineFields:
                 return FieldValues({}, False)
             fields[IODIDE_VACANCY] = cv
             fields[VACANCY_MASS_FIELD] = mv
+            if device.has_dynamic_vacancy_generation:
+                try:
+                    vac_rxn = evaluate_vacancy_generation_channels(
+                        n[idx], p[idx], cm, c0, cv, device.kinetics, derivatives=True
+                    )
+                except (ValueError, FloatingPointError, ContractError):
+                    return FieldValues({}, False)
+                assert vac_rxn.dsources_dstate is not None
+                fields["vac_rxn:rates"] = vac_rxn.rates_m3_s
+                fields["vac_rxn:sources"] = vac_rxn.sources_m3_s
+                fields["vac_rxn:dsources"] = vac_rxn.dsources_dstate
         component = device.electronic_component
         if component.interface_model is not None:
             ok = populate_interface_fields(
@@ -878,7 +895,38 @@ def _build_layout_and_terms(
                 "open-boundary iodine escape or irreversible surface immobilization "
                 "has no non-trivial closed steady inventory; use transient solving"
             )
-        if device.is_unreactive_limit:
+        if device.has_dynamic_vacancy_generation:
+            assert (
+                device.vacancy_diffusivity_faces_m2_s is not None
+                and device.kinetics.k_f_s_1 is not None
+                and device.kinetics.k_minus_f_m3_s is not None
+                and device.kinetics.k_g_m3_s is not None
+                and device.kinetics.k_minus_g_m3_s is not None
+            )
+            dv = device.vacancy_diffusivity_faces_m2_s
+            node_has_dv: NDArray[np.bool_] = np.zeros(m_count, dtype=bool)
+            node_has_dv[:-1] |= dv > 0.0
+            node_has_dv[1:] |= dv > 0.0
+            node_has_rxn = (
+                (device.kinetics.k_f_s_1 > 0.0)
+                | (device.kinetics.k_minus_f_m3_s > 0.0)
+                | (device.kinetics.k_g_m3_s > 0.0)
+                | (device.kinetics.k_minus_g_m3_s > 0.0)
+            )
+            if np.any(~(node_has_dv | node_has_rxn)):
+                raise CapabilityError(
+                    "dynamic vacancy steady solve requires every chemical node to "
+                    "have positive vacancy diffusivity or active vacancy kinetics"
+                )
+            constraints.append(
+                ConstraintRows(
+                    IODIDE,
+                    (inventory_node,),
+                    "chem.net_stoichiometry_inventory",
+                    INVENTORY_UNIT,
+                )
+            )
+        elif device.is_unreactive_limit:
             for sp in IODINE_BLOCKS:
                 constraints.append(
                     ConstraintRows(
@@ -894,7 +942,7 @@ def _build_layout_and_terms(
                     INVENTORY_UNIT,
                 )
             )
-        if device.has_mobile_vacancy:
+        if device.has_mobile_vacancy and not device.has_dynamic_vacancy_generation:
             assert device.vacancy_diffusivity_faces_m2_s is not None
             if np.all(device.vacancy_diffusivity_faces_m2_s == 0.0):
                 constraints.append(
@@ -1050,6 +1098,23 @@ def _build_layout_and_terms(
                 vac_transport,
             )
         )
+        if device.has_dynamic_vacancy_generation:
+            terms.append(
+                IodineVacancyChemReactionTerm(
+                    chem_node_indices=device.chem_node_indices,
+                    thermal_voltage_V=comp.thermal_voltage_V,
+                    binding_identity=device.identity,
+                )
+            )
+            if device.kinetics.has_hole_vacancy_generation:
+                terms.append(
+                    IodineVacancyHoleReactionTerm(
+                        node_count=n_count,
+                        chem_node_indices=device.chem_node_indices,
+                        thermal_voltage_V=comp.thermal_voltage_V,
+                        binding_identity=device.identity,
+                    )
+                )
     if comp.interface_model is not None:
         if comp.interface_model.has_sheet_charge:
             terms.append(InterfaceGaussPort(comp))
@@ -1094,13 +1159,29 @@ def _build_layout_and_terms(
                 )
 
     if constrained_steady:
-        if device.is_unreactive_limit:
+        if device.has_dynamic_vacancy_generation:
+            assert device.vacancy_map is not None
+            u_ref = device.initial_chem_coordinates()
+            m = device.chem_node_count
+            ref_net = (
+                device.iodide_map.density_m3(u_ref[:m])
+                + device.atom_map.density_m3(u_ref[m : 2 * m])
+                + 2.0 * device.mol_map.density_m3(u_ref[2 * m : 3 * m])
+                - device.vacancy_map.density_m3(u_ref[3 * m : 4 * m])
+            )
+            terms.append(
+                IodineNetStoichiometryTerm(
+                    reference_net_stoichiometry_m3=ref_net,
+                    binding_identity=device.identity,
+                )
+            )
+        elif device.is_unreactive_limit:
             terms.append(SingleSpeciesInventoryTerm(device, IODIDE))
             terms.append(SingleSpeciesInventoryTerm(device, IODINE_ATOM))
             terms.append(SingleSpeciesInventoryTerm(device, IODINE_MOLECULE))
         else:
             terms.append(TotalIodineInventoryTerm(device))
-        if device.has_mobile_vacancy:
+        if device.has_mobile_vacancy and not device.has_dynamic_vacancy_generation:
             assert (
                 device.vacancy_map is not None
                 and device.vacancy_diffusivity_faces_m2_s is not None

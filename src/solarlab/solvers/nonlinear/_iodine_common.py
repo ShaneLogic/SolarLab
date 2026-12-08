@@ -96,19 +96,34 @@ def iodine_convergence_norm(
             if comp.channel(carrier, side).kind == "fixed_reservoir":
                 pointwise[offset + node] = True
     if constrained_steady:
-        if device.is_unreactive_limit:
+        if device.has_dynamic_vacancy_generation:
+            pointwise[chem_slices["iodide"].start + inventory_node] = True
+        elif device.is_unreactive_limit:
             for sp, sl in chem_slices.items():
                 if sp != IODIDE_VACANCY:
                     pointwise[sl.start + inventory_node] = True
         else:
             pointwise[chem_slices["iodide"].start + inventory_node] = True
-        if device.has_mobile_vacancy:
+        if device.has_mobile_vacancy and not device.has_dynamic_vacancy_generation:
             assert device.vacancy_diffusivity_faces_m2_s is not None
             vac_sl = chem_slices[IODIDE_VACANCY]
             if np.all(device.vacancy_diffusivity_faces_m2_s == 0.0):
                 pointwise[vac_sl] = True
             else:
                 pointwise[vac_sl.start + inventory_node] = True
+
+    check_net_stoich_sum = (
+        not constrained_steady
+        and device.has_dynamic_vacancy_generation
+        and (
+            device.volumetric_mol_escape_s_1 is None
+            or not bool(np.any(device.volumetric_mol_escape_s_1 > 0.0))
+        )
+    )
+    sl_m = chem_slices["iodide"]
+    sl_0 = chem_slices["iodine_atom"]
+    sl_2 = chem_slices["iodine_molecule"]
+    sl_v = chem_slices[IODIDE_VACANCY] if IODIDE_VACANCY in chem_slices else None
 
     def norm(scaled_residual: NDArray[np.float64]) -> float:
         vals = np.asarray(scaled_residual, dtype=np.float64)
@@ -122,7 +137,15 @@ def iodine_convergence_norm(
         chem_rows = abs_v[3 * n_count :].copy()
         chem_rows[pointwise[3 * n_count :]] = 0.0
         chem_bal = float(np.sum(chem_rows)) / (float(n_chem_blocks) * m_count)
-        return max(max_fixed, carrier_bal, chem_bal)
+        net_stoich_bal = 0.0
+        if check_net_stoich_sum and sl_v is not None:
+            # Global signed net-stoichiometry sum cancels all internal reactions
+            # (a_net^T @ nu == 0) and telescopes all internal fluxes, so tightening
+            # this scalar sum by 2000x drives BDF step conservation to ~1e-13 with
+            # zero individual-row ULP stalling.
+            net_vec = vals[sl_m] + vals[sl_0] + 2.0 * vals[sl_2] - vals[sl_v]
+            net_stoich_bal = 2.0e3 * abs(math.fsum(net_vec.tolist()))
+        return max(max_fixed, carrier_bal, chem_bal, net_stoich_bal)
 
     return norm
 
@@ -139,6 +162,19 @@ def positive_species_gate(
             if device.has_mobile_vacancy:
                 cv, _ = device.vacancy_density_and_tangent(u)
                 vac_ok = bool(np.all(np.isfinite(cv)) and np.all(cv > 0.0))
+                if (
+                    vac_ok
+                    and device.has_dynamic_vacancy_generation
+                    and device.kinetics.frenkel_lattice_closure == "finite_site_depletion"
+                ):
+                    kin = device.kinetics
+                    assert (
+                        kin.N_lat_m3 is not None
+                        and kin.k_f_s_1 is not None
+                        and kin.k_g_m3_s is not None
+                    )
+                    act_lat = (kin.k_f_s_1 > 0.0) | (kin.k_g_m3_s > 0.0)
+                    vac_ok = bool(not np.any(act_lat & (cv >= kin.N_lat_m3)))
         except (ValueError, FloatingPointError):
             return GateOutcome("positive_finite_densities", False, math.inf, 0.5)
         ok = bool(

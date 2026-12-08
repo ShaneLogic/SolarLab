@@ -214,7 +214,7 @@ def run_iodine_aging_protocol(
     t_wall_start = time.monotonic()
     u_curr, state_0 = initialize_iodine_aging_state(device, initial_u=initial_u)
     inv_0 = state_0.total_iodine_inventory_m2
-    tracker = IodineConservationTracker(reference_iodine_inventory_m2=inv_0)
+    tracker = IodineConservationTracker.for_device(device, state_0)
 
     # Collect stage-end times + user checkpoint times
     stage_bounds: list[tuple[float, float, StressRecoveryStage]] = []

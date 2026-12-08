@@ -74,6 +74,7 @@ class IodineStepAccounting:
     max_total_current_spread_A_m2: float
     in_device_vacancy_m2: float | None = None
     step_vacancy_conservation_residual_m2: float = 0.0
+    step_net_stoichiometry_residual_m2: float = 0.0
 
 
 def iodine_bdf_newton_settings(
@@ -112,7 +113,13 @@ def iodine_bdf_newton_settings(
             if comp.channel(carrier, side).kind == "fixed_reservoir":
                 weights[offset + node] = 1.0e11
 
-    inv_ref = max(device.reference_iodine_inventory_m2, 1.0)
+    inv_ref = max(
+        device.reference_iodine_inventory_m2,
+        device.reference_vacancy_inventory_m2
+        if device.has_dynamic_vacancy_generation
+        else 0.0,
+        1.0,
+    )
     # Per-species diagonal flux scaling aligned with merit = 0.5 * ||scaled||_2^2:
     # monomer rows stay >=20x above PVK fast-redox ULP (~1.6e-12 A/m^2), while trace I_2
     # enforces 1e-13 A/m^2 (~75x above I_2 ULP) so outgassing equilibrates at every step.
@@ -277,16 +284,23 @@ def iodine_bdf_seed(step: BDFStep) -> Vector:
     # open outgassing / contact oxidation below the per-row monomer ULP flux cap.
     if dev.has_open_iodine_loss and step.dt_s >= 1.0 and bdf_norm(scaled_try) <= 1.2:
         slices = dev.chem_slices
-        inv_ref = max(dev.reference_iodine_inventory_m2, 1.0)
-        tot_imb = abs(
-            math.fsum(
-                (
-                    f_try[slices["iodide"]]
-                    + f_try[slices["iodine_atom"]]
-                    + 2.0 * f_try[slices["iodine_molecule"]]
-                ).tolist()
-            )
+        inv_ref = max(
+            dev.reference_iodine_inventory_m2,
+            dev.reference_vacancy_inventory_m2 if dev.has_dynamic_vacancy_generation else 0.0,
+            1.0,
         )
+
+        def _net_imbalance(f_vec: NDArray[np.float64]) -> float:
+            tot = (
+                f_vec[slices["iodide"]]
+                + f_vec[slices["iodine_atom"]]
+                + 2.0 * f_vec[slices["iodine_molecule"]]
+            )
+            if dev.has_dynamic_vacancy_generation:
+                tot = tot - f_vec[slices[IODIDE_VACANCY]]
+            return abs(math.fsum(tot.tolist()))
+
+        tot_imb = _net_imbalance(f_try)
         if tot_imb * step.dt_s > 5.0e-11 * inv_ref:
             for _ in range(2):
                 try:
@@ -307,15 +321,7 @@ def iodine_bdf_seed(step: BDFStep) -> Vector:
                     break
                 u_cur = u_next
                 f_try = f_next
-                tot_imb = abs(
-                    math.fsum(
-                        (
-                            f_try[slices["iodide"]]
-                            + f_try[slices["iodine_atom"]]
-                            + 2.0 * f_try[slices["iodine_molecule"]]
-                        ).tolist()
-                    )
-                )
+                tot_imb = _net_imbalance(f_try)
                 if tot_imb * step.dt_s <= 1.0e-11 * inv_ref:
                     break
             scaled_try = base_settings.scaling.scaled(f_try)
@@ -451,12 +457,26 @@ def iodine_step_accounting(step: BDFStep, u: Vector) -> IodineStepAccounting:
     ):
         immob_rate += brates["contact_oxidation_right_m2_s"]
 
-    # Discrete BDF balance: dM_I/dt + esc_atoms_rate + immob_rate == 0
-    step_cons_res_m2 = (d_iodine_rate_m2_s + esc_atoms_rate + immob_rate) * step.dt_s
+    # Discrete BDF balance:
+    # - M1 / static: dM_I/dt + esc + immob == 0 and dM_V/dt == 0 separately
+    # - M2 (dynamic vacancy generation): d(M_I - M_V)/dt + esc + immob == 0
+    step_iodine_res_m2 = (d_iodine_rate_m2_s + esc_atoms_rate + immob_rate) * step.dt_s
     step_vac_res_m2 = 0.0
+    d_vac_rate_m2_s = 0.0
     if device.has_mobile_vacancy:
         d_cv_dt = phys_rate[slices[IODIDE_VACANCY]]
-        step_vac_res_m2 = math.fsum(d_cv_dt.tolist()) * step.dt_s
+        d_vac_rate_m2_s = math.fsum(d_cv_dt.tolist())
+        step_vac_res_m2 = d_vac_rate_m2_s * step.dt_s
+    step_net_stoich_res_m2 = (
+        (d_iodine_rate_m2_s - d_vac_rate_m2_s + esc_atoms_rate + immob_rate) * step.dt_s
+        if device.has_mobile_vacancy
+        else step_iodine_res_m2
+    )
+    step_cons_res_m2 = (
+        step_net_stoich_res_m2
+        if device.has_dynamic_vacancy_generation
+        else step_iodine_res_m2
+    )
 
     # Maxwell total current across every interior face: J_cond + dD_face/dt
     j_cond = endpoint.face_conduction_current_A_m2(u)
@@ -486,6 +506,7 @@ def iodine_step_accounting(step: BDFStep, u: Vector) -> IodineStepAccounting:
         max_total_current_spread_A_m2=spread,
         in_device_vacancy_m2=state.total_vacancy_inventory_m2,
         step_vacancy_conservation_residual_m2=step_vac_res_m2,
+        step_net_stoichiometry_residual_m2=step_net_stoich_res_m2,
     )
 
 
@@ -576,27 +597,51 @@ def solve_iodine_bdf_transient(
 
     def assess(step: BDFStep, u: Vector) -> Assessment:
         acct = iodine_step_accounting(step, u)
-        inv_ref = max(device.reference_iodine_inventory_m2, 1.0)
-        rel_err = abs(acct.step_conservation_residual_m2) / inv_ref
-        step_lim = 1.0e-9
-        if (
-            isinstance(step.endpoint, AssembledIodine1DProblem)
-            and step.endpoint.generation_scale > 0.0
-        ):
-            step_lim = max(1.0e-9, (6.0e-8 / Q) * step.dt_s / inv_ref)
-        gate = GateOutcome(
-            "step_iodine_conservation", rel_err <= step_lim, rel_err, step_lim
-        )
-        checks: list[GateOutcome] = [gate]
-        if device.has_mobile_vacancy:
-            vac_ref = max(device.reference_vacancy_inventory_m2, 1.0)
-            vac_rel = abs(acct.step_vacancy_conservation_residual_m2) / vac_ref
-            vac_lim = max(1.0e-9, (6.0e-8 / Q) * step.dt_s / vac_ref)
+        checks: list[GateOutcome] = []
+        if device.has_dynamic_vacancy_generation:
+            stoich_ref = max(
+                device.reference_iodine_inventory_m2,
+                device.reference_vacancy_inventory_m2,
+                1.0,
+            )
+            rel_err = abs(acct.step_net_stoichiometry_residual_m2) / stoich_ref
+            step_lim = 1.0e-9
+            if (
+                isinstance(step.endpoint, AssembledIodine1DProblem)
+                and step.endpoint.generation_scale > 0.0
+            ):
+                step_lim = max(1.0e-9, (6.0e-8 / Q) * step.dt_s / stoich_ref)
             checks.append(
                 GateOutcome(
-                    "step_vacancy_conservation", vac_rel <= vac_lim, vac_rel, vac_lim
+                    "step_net_stoichiometry_conservation",
+                    rel_err <= step_lim,
+                    rel_err,
+                    step_lim,
                 )
             )
+        else:
+            inv_ref = max(device.reference_iodine_inventory_m2, 1.0)
+            rel_err = abs(acct.step_conservation_residual_m2) / inv_ref
+            step_lim = 1.0e-9
+            if (
+                isinstance(step.endpoint, AssembledIodine1DProblem)
+                and step.endpoint.generation_scale > 0.0
+            ):
+                step_lim = max(1.0e-9, (6.0e-8 / Q) * step.dt_s / inv_ref)
+            checks.append(
+                GateOutcome(
+                    "step_iodine_conservation", rel_err <= step_lim, rel_err, step_lim
+                )
+            )
+            if device.has_mobile_vacancy:
+                vac_ref = max(device.reference_vacancy_inventory_m2, 1.0)
+                vac_rel = abs(acct.step_vacancy_conservation_residual_m2) / vac_ref
+                vac_lim = max(1.0e-9, (6.0e-8 / Q) * step.dt_s / vac_ref)
+                checks.append(
+                    GateOutcome(
+                        "step_vacancy_conservation", vac_rel <= vac_lim, vac_rel, vac_lim
+                    )
+                )
         acct_dict: dict[str, float] = {
             "in_device_iodine_m2": acct.in_device_iodine_m2,
             "step_escaped_iodine_atoms_m2": acct.step_escaped_iodine_atoms_m2,
@@ -606,6 +651,9 @@ def solve_iodine_bdf_transient(
             "max_total_current_spread_A_m2": acct.max_total_current_spread_A_m2,
             "step_vacancy_conservation_residual_m2": (
                 acct.step_vacancy_conservation_residual_m2
+            ),
+            "step_net_stoichiometry_residual_m2": (
+                acct.step_net_stoichiometry_residual_m2
             ),
         }
         if acct.in_device_vacancy_m2 is not None:
@@ -694,6 +742,9 @@ def solve_iodine_bdf_transient(
                 ),
                 step_vacancy_conservation_residual_m2=float(
                     acc.get("step_vacancy_conservation_residual_m2", 0.0)
+                ),
+                step_net_stoichiometry_residual_m2=float(
+                    acc.get("step_net_stoichiometry_residual_m2", 0.0)
                 ),
             )
         )

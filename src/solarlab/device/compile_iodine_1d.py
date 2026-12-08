@@ -48,6 +48,10 @@ from solarlab.physics.chemistry import (
     harmonic_face_diffusivity_m2_s,
     smoluchowski_rate_m3_s,
 )
+from solarlab.physics.chemistry.iodine_kinetics import (
+    FrenkelLatticeClosure,
+    equilibrium_iodine_vacancy_populations_m3,
+)
 from solarlab.physics.transport.electrochemical_flux import LEGACY_SUMMED_POTENTIAL_V1
 from solarlab.solvers.nonlinear.steady_1d import SteadyOptions, solve_equilibrium
 
@@ -68,6 +72,7 @@ IodineRateParameterization = Literal[
 ]
 _RATE_MODES: frozenset[str] = frozenset(get_args(IodineRateParameterization))
 _VACANCY_MODES: frozenset[str] = frozenset(get_args(VacancyMode))
+_FRENKEL_CLOSURES: frozenset[str] = frozenset(get_args(FrenkelLatticeClosure))
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +111,14 @@ class IodineLayerSpec:
     initial_vacancy_m3: float | None = None
     partition_vacancy: float = 1.0
     vacancy_site_limit_m3: float | None = None
+    # Optional M2 dynamic vacancy generation rates (Frenkel R_f and hole oxidation R_g)
+    k_f_s_1: float = 0.0
+    k_minus_f_m3_s: float = 0.0
+    N_lat_m3: float = 0.0
+    k_g_m3_s: float = 0.0
+    k_minus_g_m3_s: float | None = None
+    frenkel_redr_exponent: float = 0.0
+    frenkel_redr_reference_m3: float = 1.0e20
 
     def __post_init__(self) -> None:
         if not self.layer_id:
@@ -135,6 +148,11 @@ class IodineLayerSpec:
             "capture_radius_m",
             "n_e_star_m3",
             "volumetric_mol_escape_s_1",
+            "k_f_s_1",
+            "k_minus_f_m3_s",
+            "N_lat_m3",
+            "k_g_m3_s",
+            "frenkel_redr_exponent",
         ):
             val = float(getattr(self, name))
             if not math.isfinite(val) or val < 0.0:
@@ -147,11 +165,20 @@ class IodineLayerSpec:
             "partition_atom",
             "partition_mol",
             "partition_vacancy",
+            "frenkel_redr_reference_m3",
         ):
             pval = float(getattr(self, pname))
             if not math.isfinite(pval) or pval <= 0.0:
                 raise ContractError(f"{pname}_must_be_strictly_positive")
             object.__setattr__(self, pname, pval)
+
+        if self.frenkel_redr_exponent > 4.0:
+            raise ContractError("frenkel_redr_exponent_exceeds_physical_bound")
+        if self.k_minus_g_m3_s is not None:
+            kmg_val = float(self.k_minus_g_m3_s)
+            if not math.isfinite(kmg_val) or kmg_val < 0.0:
+                raise ContractError("k_minus_g_m3_s_must_be_finite_nonnegative")
+            object.__setattr__(self, "k_minus_g_m3_s", kmg_val)
 
         comp_donor = (
             self.initial_iodide_m3
@@ -182,6 +209,19 @@ class IodineLayerSpec:
             if not math.isfinite(vlim) or vlim <= 0.0 or init_vac >= vlim:
                 raise ContractError("initial_vacancy_must_be_below_positive_site_limit")
             object.__setattr__(self, "vacancy_site_limit_m3", vlim)
+
+        has_vac_rxn = (
+            self.k_f_s_1 > 0.0
+            or self.k_minus_f_m3_s > 0.0
+            or self.k_g_m3_s > 0.0
+            or (self.k_minus_g_m3_s is not None and self.k_minus_g_m3_s > 0.0)
+        )
+        if has_vac_rxn and self.vacancy_mode == "static":
+            raise ContractError("dynamic_vacancy_generation_requires_mobile_vacancy_mode")
+        if (self.k_f_s_1 > 0.0 or self.k_g_m3_s > 0.0) and (
+            self.N_lat_m3 <= 0.0 or init_vac >= self.N_lat_m3
+        ):
+            raise ContractError("initial_vacancy_must_be_below_positive_N_lat_m3")
 
     @classmethod
     def from_cgs(
@@ -216,6 +256,13 @@ class IodineLayerSpec:
         initial_vacancy_cm3: float | None = None,
         partition_vacancy: float = 1.0,
         vacancy_site_limit_cm3: float | None = None,
+        k_f_s_1: float = 0.0,
+        k_minus_f_cm3_s: float = 0.0,
+        N_lat_cm3: float = 0.0,
+        k_g_cm3_s: float = 0.0,
+        k_minus_g_cm3_s: float | None = None,
+        frenkel_redr_exponent: float = 0.0,
+        frenkel_redr_reference_cm3: float = 1.0e14,
     ) -> IodineLayerSpec:
         """Construct SI layer specification directly from literature CGS units."""
         return cls(
@@ -262,6 +309,15 @@ class IodineLayerSpec:
                 if vacancy_site_limit_cm3 is None
                 else vacancy_site_limit_cm3 * 1.0e6
             ),
+            k_f_s_1=k_f_s_1,
+            k_minus_f_m3_s=k_minus_f_cm3_s * 1.0e-6,
+            N_lat_m3=N_lat_cm3 * 1.0e6,
+            k_g_m3_s=k_g_cm3_s * 1.0e-6,
+            k_minus_g_m3_s=(
+                None if k_minus_g_cm3_s is None else k_minus_g_cm3_s * 1.0e-6
+            ),
+            frenkel_redr_exponent=frenkel_redr_exponent,
+            frenkel_redr_reference_m3=frenkel_redr_reference_cm3 * 1.0e6,
         )
 
 
@@ -293,6 +349,7 @@ class IodineChemistryDeclaration:
     enforce_spatial_wegscheider: bool = True
     steric_diffusion_only: bool = True
     vacancy_mode: VacancyMode | None = None
+    frenkel_lattice_closure: FrenkelLatticeClosure | None = None
 
     def __post_init__(self) -> None:
         items = tuple(self.layers)
@@ -303,6 +360,11 @@ class IodineChemistryDeclaration:
             raise ContractError("duplicate_iodine_layer_id")
         if self.vacancy_mode is not None and self.vacancy_mode not in _VACANCY_MODES:
             raise ContractError("unknown_iodine_vacancy_mode")
+        if (
+            self.frenkel_lattice_closure is not None
+            and self.frenkel_lattice_closure not in _FRENKEL_CLOSURES
+        ):
+            raise ContractError("unknown_frenkel_lattice_closure")
         layer_modes = {
             item.vacancy_mode for item in items if item.vacancy_mode is not None
         }
@@ -317,6 +379,15 @@ class IodineChemistryDeclaration:
             resolved = next(iter(layer_modes))
         else:
             resolved = "static"
+        any_vac_rxn = any(
+            item.k_f_s_1 > 0.0
+            or item.k_minus_f_m3_s > 0.0
+            or item.k_g_m3_s > 0.0
+            or (item.k_minus_g_m3_s is not None and item.k_minus_g_m3_s > 0.0)
+            for item in items
+        )
+        if any_vac_rxn and resolved != "mobile":
+            raise ContractError("dynamic_vacancy_generation_requires_mobile_vacancy_mode")
         object.__setattr__(self, "layers", items)
         object.__setattr__(self, "vacancy_mode", resolved)
 
@@ -343,6 +414,13 @@ def bitton_tessler_2023_table_s1_chemistry(
     perovskite_D_vacancy_cm2_s: float = 0.0,
     transport_D_vacancy_cm2_s: float = 0.0,
     transport_partition_vacancy: float = 1.0,
+    perovskite_k_f_s_1: float = 0.0,
+    perovskite_k_minus_f_cm3_s: float = 0.0,
+    perovskite_N_lat_cm3: float = 0.0,
+    perovskite_k_g_cm3_s: float = 0.0,
+    frenkel_lattice_closure: FrenkelLatticeClosure | None = None,
+    frenkel_redr_exponent: float = 0.0,
+    frenkel_redr_reference_cm3: float = 1.0e14,
 ) -> IodineChemistryDeclaration:
     """Return Bitton & Tessler (2023) SI Table S1 iodine parameters."""
     unreactive = float(perovskite_ka_cm3_s) == 0.0
@@ -367,6 +445,12 @@ def bitton_tessler_2023_table_s1_chemistry(
         n_e_star_cm3=1.0e8,
         volumetric_mol_escape_s_1=perovskite_volumetric_mol_escape_s_1,
         D_vacancy_cm2_s=perovskite_D_vacancy_cm2_s,
+        k_f_s_1=perovskite_k_f_s_1,
+        k_minus_f_cm3_s=perovskite_k_minus_f_cm3_s,
+        N_lat_cm3=perovskite_N_lat_cm3,
+        k_g_cm3_s=perovskite_k_g_cm3_s,
+        frenkel_redr_exponent=frenkel_redr_exponent,
+        frenkel_redr_reference_cm3=frenkel_redr_reference_cm3,
     )
     if domain_mode == "absorber_blocking":
         layers: tuple[IodineLayerSpec, ...] = (pvk,)
@@ -431,6 +515,7 @@ def bitton_tessler_2023_table_s1_chemistry(
         right_boundary=rb,
         initialize_equilibrium_split=initialize_equilibrium_split and not unreactive,
         vacancy_mode=vacancy_mode,
+        frenkel_lattice_closure=frenkel_lattice_closure,
     )
 
 
@@ -614,6 +699,14 @@ def compile_iodine_device_1d(
     k_diss: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
     n_star: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
     vol_esc: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    k_f_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    k_mf_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    n_lat_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    n_lat_w: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    k_g_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    k_mg_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    redr_exp_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    redr_ref_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
     w_accum: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
 
     d_minus_faces: NDArray[np.float64] = np.zeros(m_faces, dtype=np.float64)
@@ -715,6 +808,16 @@ def compile_iodine_device_1d(
         k_diss[sl] += sub_w * spec.K_diss_m3
         n_star[sl] += sub_w * spec.n_e_star_m3
         vol_esc[sl] += sub_w * spec.volumetric_mol_escape_s_1
+        k_f_arr[sl] += sub_w * spec.k_f_s_1
+        k_mf_arr[sl] += sub_w * spec.k_minus_f_m3_s
+        if spec.N_lat_m3 > 0.0:
+            n_lat_arr[sl] += sub_w * spec.N_lat_m3
+            n_lat_w[sl] += sub_w
+        k_g_arr[sl] += sub_w * spec.k_g_m3_s
+        if spec.k_minus_g_m3_s is not None:
+            k_mg_arr[sl] += sub_w * spec.k_minus_g_m3_s
+        redr_exp_arr[sl] += sub_w * spec.frenkel_redr_exponent
+        redr_ref_arr[sl] += sub_w * spec.frenkel_redr_reference_m3
         if site_limit is not None:
             assert spec.iodide_site_limit_m3 is not None
             site_limit[sl] += sub_w * spec.iodide_site_limit_m3
@@ -771,6 +874,13 @@ def compile_iodine_device_1d(
     k_diss *= inv_w
     n_star *= inv_w
     vol_esc *= inv_w
+    k_f_arr *= inv_w
+    k_mf_arr *= inv_w
+    n_lat_arr = np.where(n_lat_w > 0.0, n_lat_arr / np.where(n_lat_w > 0.0, n_lat_w, 1.0), 0.0)
+    k_g_arr *= inv_w
+    k_mg_arr *= inv_w
+    redr_exp_arr *= inv_w
+    redr_ref_arr *= inv_w
     for span_i in range(len(active_spans) - 1):
         shared_c = active_spans[span_i][2]
         sp_l = spec_by_id[active_spans[span_i][0]]
@@ -798,6 +908,47 @@ def compile_iodine_device_1d(
     log_part_mol = np.log(part_mol_nodes[1:] / part_mol_nodes[:-1])
     log_part_vac = np.log(part_vac_nodes[1:] / part_vac_nodes[:-1])
 
+    has_any_vac_rxn = bool(
+        np.any(k_f_arr > 0.0)
+        or np.any(k_mf_arr > 0.0)
+        or np.any(k_g_arr > 0.0)
+        or np.any(k_mg_arr > 0.0)
+    )
+    has_explicit_kmg = any(
+        spec_by_id[l_id].k_minus_g_m3_s is not None for l_id, _, _ in active_spans
+    )
+    has_vac_partition = bool(np.any(log_part_vac != 0.0))
+    all_active_have_nlat = all(
+        spec_by_id[l_id].N_lat_m3 > 0.0 for l_id, _, _ in active_spans
+    )
+
+    resolved_frenkel_closure: FrenkelLatticeClosure = "finite_site_depletion"
+    if has_any_vac_rxn:
+        if chemistry.frenkel_lattice_closure is not None:
+            resolved_frenkel_closure = chemistry.frenkel_lattice_closure
+            if (
+                resolved_frenkel_closure == "finite_site_depletion"
+                and vac_site_limit is None
+                and not has_vac_partition
+                and all_active_have_nlat
+                and chemistry.steric_diffusion_only
+            ):
+                vac_site_limit = n_lat_arr.copy()
+        elif (
+            not has_vac_partition
+            and all_active_have_nlat
+            and chemistry.steric_diffusion_only
+            and (
+                vac_site_limit is None
+                or np.allclose(vac_site_limit, n_lat_arr, rtol=1.0e-12, atol=0.0)
+            )
+        ):
+            resolved_frenkel_closure = "finite_site_depletion"
+            if vac_site_limit is None:
+                vac_site_limit = n_lat_arr.copy()
+        else:
+            resolved_frenkel_closure = "dilute_constant_lattice"
+
     ni_sq_chem = component.parameters.intrinsic_product_m6[chem_indices]
     n1_override: np.ndarray | None = None
     if (
@@ -824,7 +975,7 @@ def compile_iodine_device_1d(
         rel_p2 = part_mol_nodes / part_mol_nodes[ref_mid]
         n1_spatial = (
             n1_ref
-            * (rel_pm / rel_p0)
+            * (rel_p0 / rel_pm)
             * (n_ref_chem / n_ref_chem[ref_mid])
             * np.exp(-(phi_ref_chem - phi_ref_chem[ref_mid]) / vt_V)
         )
@@ -832,6 +983,25 @@ def compile_iodine_device_1d(
         k_b = np.where(active_mask, (k_a * ni_sq_chem) / n1_spatial, 0.0)
         n1_override = np.where(active_mask, n1_spatial, 0.0)
         k_diss = kdiss_ref * ((rel_p0 * rel_p0) / rel_p2)
+
+        if (
+            has_any_vac_rxn
+            and resolved_frenkel_closure == "dilute_constant_lattice"
+            and k_f_arr[ref_mid] > 0.0
+            and k_mf_arr[ref_mid] > 0.0
+            and n_lat_arr[ref_mid] > 0.0
+        ):
+            rel_pv = part_vac_nodes / part_vac_nodes[ref_mid]
+            k_fr_ref = float(
+                (k_f_arr[ref_mid] * n_lat_arr[ref_mid]) / k_mf_arr[ref_mid]
+            )
+            act_fr = (k_mf_arr > 0.0) & (n_lat_arr > 0.0)
+            k_fr_spatial = k_fr_ref * rel_pm * rel_pv
+            k_f_arr = np.where(
+                act_fr,
+                (k_mf_arr * k_fr_spatial) / np.where(act_fr, n_lat_arr, 1.0),
+                0.0,
+            )
 
     kinetics = IodineKineticsParameters(
         k_a_m3_s=k_a,
@@ -846,6 +1016,16 @@ def compile_iodine_device_1d(
         n_1_iodine_m3=n1_override,
         thermodynamic_mode=chemistry.thermodynamic_mode,
         reaction_e_order=chemistry.reaction_e_order,
+        k_f_s_1=k_f_arr if has_any_vac_rxn else None,
+        k_minus_f_m3_s=k_mf_arr if has_any_vac_rxn else None,
+        N_lat_m3=n_lat_arr if has_any_vac_rxn else None,
+        k_g_m3_s=k_g_arr if has_any_vac_rxn else None,
+        k_minus_g_m3_s=(
+            k_mg_arr if (has_any_vac_rxn and has_explicit_kmg) else None
+        ),
+        frenkel_lattice_closure=resolved_frenkel_closure,
+        frenkel_redr_exponent=redr_exp_arr if has_any_vac_rxn else None,
+        frenkel_redr_reference_m3=redr_ref_arr if has_any_vac_rxn else None,
     )
 
     if (
@@ -855,9 +1035,19 @@ def compile_iodine_device_1d(
         eq_res = solve_equilibrium(component, options=SteadyOptions())
         n_eq = eq_res.state.electron_density_m3[chem_indices]
         tot_i = init_cm + init_c0 + 2.0 * init_c2
-        init_cm, init_c0, init_c2 = equilibrium_iodine_populations_m3(
-            tot_i, n_eq, kinetics
-        )
+        if kinetics.has_vacancy_reactions:
+            init_cm, init_c0, init_c2, init_cv = (
+                equilibrium_iodine_vacancy_populations_m3(
+                    tot_i - init_cv,
+                    n_eq,
+                    kinetics,
+                    fallback_vacancy_m3=init_cv,
+                )
+            )
+        else:
+            init_cm, init_c0, init_c2 = equilibrium_iodine_populations_m3(
+                tot_i, n_eq, kinetics
+            )
 
     scale_ref = (
         init_cm + init_c0 + 2.0 * init_c2
@@ -956,6 +1146,8 @@ def compile_iodine_device_1d(
         manifest["vacancy_map"] = vac_map.identity
         manifest["vacancy_diffusivity_faces_m2_s"] = d_vac_faces.tolist()
         manifest["log_partition_vacancy_faces"] = log_part_vac.tolist()
+        if kinetics.has_vacancy_reactions:
+            manifest["frenkel_lattice_closure"] = kinetics.frenkel_lattice_closure
     manifest_json = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(manifest_json.encode()).hexdigest()
 

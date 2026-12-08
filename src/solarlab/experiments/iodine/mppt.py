@@ -679,7 +679,7 @@ def run_iodine_mppt_protocol(
 
     u_curr, state_curr = initialize_iodine_aging_state(device, initial_u=initial_u)
     inv_0 = state_curr.total_iodine_inventory_m2
-    tracker = IodineConservationTracker(reference_iodine_inventory_m2=inv_0)
+    tracker = IodineConservationTracker.for_device(device, state_curr)
 
     mppt_points: list[IodineMPPTPoint] = []
     checkpoints: list[IodineMPPTCheckpoint] = []

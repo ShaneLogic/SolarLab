@@ -165,6 +165,13 @@ class IodineState1D:
     def voltage_V(self) -> float:
         return self.electronic_state.voltage_V
 
+    @property
+    def net_stoichiometry_m2(self) -> float | None:
+        """Signed net iodine stoichiometry ``M_I - M_V`` [m^-2] in mobile mode."""
+        if self.total_vacancy_inventory_m2 is None:
+            return None
+        return self.total_iodine_inventory_m2 - self.total_vacancy_inventory_m2
+
 
 @dataclass(frozen=True)
 class CompiledIodineDevice1D:
@@ -346,10 +353,16 @@ class CompiledIodineDevice1D:
             or self.vacancy_site_limit_m3 is not None
         ):
             raise ContractError("static_vacancy_mode_forbids_mobile_vacancy_fields")
+        if self.kinetics.has_vacancy_reactions and self.vacancy_mode != "mobile":
+            raise ContractError("dynamic_vacancy_generation_requires_mobile_vacancy_mode")
 
     @property
     def has_mobile_vacancy(self) -> bool:
         return self.vacancy_mode == "mobile"
+
+    @property
+    def has_dynamic_vacancy_generation(self) -> bool:
+        return self.has_mobile_vacancy and self.kinetics.has_vacancy_reactions
 
     @property
     def chem_block_names(self) -> tuple[str, ...]:
@@ -423,6 +436,16 @@ class CompiledIodineDevice1D:
         return math.fsum((weights * self.compensating_donor_m3).tolist())
 
     @property
+    def reference_net_stoichiometry_m2(self) -> float:
+        """Initial represented signed net stoichiometry ``M_I(0) - M_V(0)`` [m^-2]."""
+        if self.has_mobile_vacancy:
+            return (
+                self.reference_iodine_inventory_m2
+                - self.reference_vacancy_inventory_m2
+            )
+        return self.reference_iodine_inventory_m2
+
+    @property
     def reference_species_inventories_m2(self) -> dict[str, float]:
         u_init = self.initial_chem_coordinates()
         m = self.chem_node_count
@@ -466,6 +489,7 @@ class CompiledIodineDevice1D:
             and np.all(k.k_e_m3_s == 0.0)
             and np.all(k.k_e_3body_m6_s == 0.0)
             and np.all(self.volumetric_mol_escape_s_1 == 0.0)
+            and not k.has_vacancy_reactions
         )
         contact_zero = (
             self.left_boundary.contact_oxidation_rate_m4_s == 0.0

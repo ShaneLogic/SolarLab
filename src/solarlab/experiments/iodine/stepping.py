@@ -51,16 +51,35 @@ def default_aging_bdf_options() -> BDFOptions:
 
 @dataclass(slots=True)
 class IodineConservationTracker:
-    """Cumulative elemental-iodine inventory and step-ledger accumulator."""
+    """Cumulative iodine / signed net-stoichiometry inventory accumulator."""
 
     reference_iodine_inventory_m2: float
+    reference_vacancy_inventory_m2: float | None = None
+    dynamic_vacancy_generation: bool = False
     cumulative_escaped_iodine_atoms_m2: float = 0.0
     cumulative_immobilized_iodine_atoms_m2: float = 0.0
     max_relative_conservation_error: float = 0.0
     step_ledger: list[IodineStepAccounting] = field(default_factory=list)
 
+    @classmethod
+    def for_device(
+        cls, device: CompiledIodineDevice1D, initial_state: IodineState1D
+    ) -> IodineConservationTracker:
+        """Bind conservation auditing to either M1 elemental or M2 net stoichiometry."""
+        return cls(
+            reference_iodine_inventory_m2=initial_state.total_iodine_inventory_m2,
+            reference_vacancy_inventory_m2=initial_state.total_vacancy_inventory_m2,
+            dynamic_vacancy_generation=device.has_dynamic_vacancy_generation,
+        )
+
     @property
     def inventory_scale_m2(self) -> float:
+        if self.dynamic_vacancy_generation and self.reference_vacancy_inventory_m2 is not None:
+            return max(
+                self.reference_iodine_inventory_m2,
+                self.reference_vacancy_inventory_m2,
+                1.0,
+            )
         return max(self.reference_iodine_inventory_m2, 1.0)
 
     @property
@@ -82,32 +101,60 @@ class IodineConservationTracker:
     ) -> None:
         """Accumulate escaped/immobilized atoms and audit per-step residuals."""
         inv_0 = self.reference_iodine_inventory_m2
+        vac_0 = self.reference_vacancy_inventory_m2 or 0.0
         inv_scale = self.inventory_scale_m2
         for acc in steps:
             self.cumulative_escaped_iodine_atoms_m2 += acc.step_escaped_iodine_atoms_m2
             self.cumulative_immobilized_iodine_atoms_m2 += (
                 acc.step_immobilized_iodine_atoms_m2
             )
-            tot_res = (
-                acc.in_device_iodine_m2
-                + self.cumulative_escaped_iodine_atoms_m2
-                + self.cumulative_immobilized_iodine_atoms_m2
-            ) - inv_0
+            if self.dynamic_vacancy_generation:
+                vac_in = (
+                    acc.in_device_vacancy_m2
+                    if acc.in_device_vacancy_m2 is not None
+                    else vac_0
+                )
+                tot_res = (
+                    (acc.in_device_iodine_m2 - vac_in)
+                    + self.cumulative_escaped_iodine_atoms_m2
+                    + self.cumulative_immobilized_iodine_atoms_m2
+                ) - (inv_0 - vac_0)
+                step_res = acc.step_net_stoichiometry_residual_m2
+            else:
+                tot_res = (
+                    acc.in_device_iodine_m2
+                    + self.cumulative_escaped_iodine_atoms_m2
+                    + self.cumulative_immobilized_iodine_atoms_m2
+                ) - inv_0
+                step_res = acc.step_conservation_residual_m2
             self.max_relative_conservation_error = max(
                 self.max_relative_conservation_error,
                 abs(tot_res) / inv_scale,
-                abs(acc.step_conservation_residual_m2) / inv_scale,
+                abs(step_res) / inv_scale,
             )
             if append_to_ledger:
                 self.step_ledger.append(acc)
 
     def checkpoint_residual(self, state: IodineState1D) -> float:
-        """Return elemental iodine closure residual at ``state`` and update max."""
-        cons_res = (
-            state.total_iodine_inventory_m2
-            + self.cumulative_escaped_iodine_atoms_m2
-            + self.cumulative_immobilized_iodine_atoms_m2
-        ) - self.reference_iodine_inventory_m2
+        """Return elemental iodine or signed net-stoichiometry closure residual."""
+        if self.dynamic_vacancy_generation:
+            vac_0 = self.reference_vacancy_inventory_m2 or 0.0
+            vac_in = (
+                state.total_vacancy_inventory_m2
+                if state.total_vacancy_inventory_m2 is not None
+                else vac_0
+            )
+            cons_res = (
+                (state.total_iodine_inventory_m2 - vac_in)
+                + self.cumulative_escaped_iodine_atoms_m2
+                + self.cumulative_immobilized_iodine_atoms_m2
+            ) - (self.reference_iodine_inventory_m2 - vac_0)
+        else:
+            cons_res = (
+                state.total_iodine_inventory_m2
+                + self.cumulative_escaped_iodine_atoms_m2
+                + self.cumulative_immobilized_iodine_atoms_m2
+            ) - self.reference_iodine_inventory_m2
         self.max_relative_conservation_error = max(
             self.max_relative_conservation_error,
             abs(cons_res) / self.inventory_scale_m2,
