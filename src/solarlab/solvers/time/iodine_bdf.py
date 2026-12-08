@@ -22,14 +22,14 @@ from solarlab.equations.assembly.iodine_1d import (
     AssembledIodine1DProblem,
     iodine_system,
 )
-from solarlab.equations.iodine_1d import CompiledIodineDevice1D
+from solarlab.equations.iodine_1d import IODIDE_VACANCY, CompiledIodineDevice1D
 from solarlab.solvers.nonlinear._iodine_common import (
-    _carrier_density_basin_lift,
-    _harmonic_voltage_lift,
-    _inferred_voltage_V,
-    _poisson_weights_with_ions,
-    _positive_species_gate,
+    carrier_density_basin_lift,
+    harmonic_voltage_lift,
+    inferred_voltage_V,
     iodine_convergence_norm,
+    poisson_weights_with_ions,
+    positive_species_gate,
     solve_frozen_chemistry_electronic_1d,
 )
 from solarlab.solvers.nonlinear.newton import NewtonSettings, factorize, solve_newton
@@ -72,6 +72,8 @@ class IodineStepAccounting:
     step_conservation_residual_m2: float
     terminal_current_A_m2: float
     max_total_current_spread_A_m2: float
+    in_device_vacancy_m2: float | None = None
+    step_vacancy_conservation_residual_m2: float = 0.0
 
 
 def iodine_bdf_newton_settings(
@@ -97,7 +99,7 @@ def iodine_bdf_newton_settings(
     dt_s = max(step.dt_s, 1.0e-30)
 
     weights: NDArray[np.float64] = np.empty(device.state_size, dtype=np.float64)
-    weights[:n_count] = _poisson_weights_with_ions(device) / poisson_tolerance
+    weights[:n_count] = poisson_weights_with_ions(device) / poisson_tolerance
     w_cont = 2.0 * n_count * Q / continuity_tolerance_A_m2
     old_c_s = float(
         np.sum(np.abs(step.history[0].storage_value[n_count : 3 * n_count]))
@@ -137,14 +139,18 @@ def iodine_bdf_newton_settings(
     iodide_step = (
         10.0 if device.steric_site_limit_m3 is not None else chem_coordinate_step
     )
-    max_step = np.concatenate(
-        (
-            np.full(n_count, potential_step_V),
-            np.full(2 * n_count, quasi_fermi_step),
-            np.full(m_count, iodide_step),
-            np.full((n_chem_blocks - 1) * m_count, chem_coordinate_step),
+    step_parts = [
+        np.full(n_count, potential_step_V),
+        np.full(2 * n_count, quasi_fermi_step),
+        np.full(m_count, iodide_step),
+        np.full(2 * m_count, chem_coordinate_step),
+    ]
+    if device.has_mobile_vacancy:
+        vac_step = (
+            10.0 if device.vacancy_site_limit_m3 is not None else chem_coordinate_step
         )
-    )
+        step_parts.append(np.full(m_count, vac_step))
+    max_step = np.concatenate(step_parts)
     lower = np.concatenate(
         (
             np.full(3 * n_count, -math.inf),
@@ -161,7 +167,7 @@ def iodine_bdf_newton_settings(
             max_jacobian_evaluations=max_iterations + 2,
             max_backtracks=16,
         ),
-        gates=(_positive_species_gate(device, step.endpoint.voltage_V),),
+        gates=(positive_species_gate(device, step.endpoint.voltage_V),),
         reuse_jacobian=False,
     )
 
@@ -229,11 +235,11 @@ def iodine_bdf_seed(step: BDFStep) -> Vector:
     u_cur = np.array(prev.u, dtype=np.float64, copy=True)
     dev = step.endpoint.device
     u_cur[3 * dev.node_count :] = np.maximum(u_cur[3 * dev.node_count :], -115.0)
-    v_prev = _inferred_voltage_V(dev, u_cur)
+    v_prev = inferred_voltage_V(dev, u_cur)
     v_next = step.endpoint.voltage_V
     if abs(v_next - v_prev) > 1.0e-13:
         u_cur = np.array(
-            _harmonic_voltage_lift(dev, u_cur, v_prev, v_next),
+            harmonic_voltage_lift(dev, u_cur, v_prev, v_next),
             dtype=np.float64,
             copy=True,
         )
@@ -323,7 +329,7 @@ def iodine_bdf_seed(step: BDFStep) -> Vector:
     cur_v = v_next
     if abs(cur_v) > 1.0e-13:
         u_cur = np.array(
-            _harmonic_voltage_lift(dev, u_cur, cur_v, 0.0),
+            harmonic_voltage_lift(dev, u_cur, cur_v, 0.0),
             dtype=np.float64,
             copy=True,
         )
@@ -353,13 +359,13 @@ def iodine_bdf_seed(step: BDFStep) -> Vector:
         u_try = u_cur
         if abs(v_s - cur_v) > 1.0e-13:
             u_try = np.array(
-                _harmonic_voltage_lift(dev, u_try, cur_v, v_s),
+                harmonic_voltage_lift(dev, u_try, cur_v, v_s),
                 dtype=np.float64,
                 copy=True,
             )
         if g_s > cur_g:
             u_try = np.array(
-                _carrier_density_basin_lift(
+                carrier_density_basin_lift(
                     CallableProblem(sub_step.residual, sub_step.jacobian),
                     dev,
                     u_try,
@@ -392,7 +398,7 @@ def iodine_bdf_seed(step: BDFStep) -> Vector:
             break
     if abs(v_next - cur_v) > 1.0e-13:
         u_cur = np.array(
-            _harmonic_voltage_lift(dev, u_cur, cur_v, v_next),
+            harmonic_voltage_lift(dev, u_cur, cur_v, v_next),
             dtype=np.float64,
             copy=True,
         )
@@ -447,6 +453,10 @@ def iodine_step_accounting(step: BDFStep, u: Vector) -> IodineStepAccounting:
 
     # Discrete BDF balance: dM_I/dt + esc_atoms_rate + immob_rate == 0
     step_cons_res_m2 = (d_iodine_rate_m2_s + esc_atoms_rate + immob_rate) * step.dt_s
+    step_vac_res_m2 = 0.0
+    if device.has_mobile_vacancy:
+        d_cv_dt = phys_rate[slices[IODIDE_VACANCY]]
+        step_vac_res_m2 = math.fsum(d_cv_dt.tolist()) * step.dt_s
 
     # Maxwell total current across every interior face: J_cond + dD_face/dt
     j_cond = endpoint.face_conduction_current_A_m2(u)
@@ -474,6 +484,8 @@ def iodine_step_accounting(step: BDFStep, u: Vector) -> IodineStepAccounting:
         step_conservation_residual_m2=step_cons_res_m2,
         terminal_current_A_m2=j_term,
         max_total_current_spread_A_m2=spread,
+        in_device_vacancy_m2=state.total_vacancy_inventory_m2,
+        step_vacancy_conservation_residual_m2=step_vac_res_m2,
     )
 
 
@@ -494,7 +506,7 @@ def solve_iodine_bdf_transient(
     step_ledger: list[IodineStepAccounting] = []
 
     start_s = float(interval_s[0])
-    v_u0 = _inferred_voltage_V(device, initial_u)
+    v_u0 = inferred_voltage_V(device, initial_u)
     v_start_target = float(voltage_fn(start_s))
     g_start_target = float(generation_fn(start_s))
     all_events = list(events)
@@ -575,16 +587,32 @@ def solve_iodine_bdf_transient(
         gate = GateOutcome(
             "step_iodine_conservation", rel_err <= step_lim, rel_err, step_lim
         )
+        checks: list[GateOutcome] = [gate]
+        if device.has_mobile_vacancy:
+            vac_ref = max(device.reference_vacancy_inventory_m2, 1.0)
+            vac_rel = abs(acct.step_vacancy_conservation_residual_m2) / vac_ref
+            vac_lim = max(1.0e-9, (6.0e-8 / Q) * step.dt_s / vac_ref)
+            checks.append(
+                GateOutcome(
+                    "step_vacancy_conservation", vac_rel <= vac_lim, vac_rel, vac_lim
+                )
+            )
+        acct_dict: dict[str, float] = {
+            "in_device_iodine_m2": acct.in_device_iodine_m2,
+            "step_escaped_iodine_atoms_m2": acct.step_escaped_iodine_atoms_m2,
+            "step_immobilized_iodine_atoms_m2": acct.step_immobilized_iodine_atoms_m2,
+            "step_conservation_residual_m2": acct.step_conservation_residual_m2,
+            "terminal_current_A_m2": acct.terminal_current_A_m2,
+            "max_total_current_spread_A_m2": acct.max_total_current_spread_A_m2,
+            "step_vacancy_conservation_residual_m2": (
+                acct.step_vacancy_conservation_residual_m2
+            ),
+        }
+        if acct.in_device_vacancy_m2 is not None:
+            acct_dict["in_device_vacancy_m2"] = acct.in_device_vacancy_m2
         return Assessment(
-            accounting={
-                "in_device_iodine_m2": acct.in_device_iodine_m2,
-                "step_escaped_iodine_atoms_m2": acct.step_escaped_iodine_atoms_m2,
-                "step_immobilized_iodine_atoms_m2": acct.step_immobilized_iodine_atoms_m2,
-                "step_conservation_residual_m2": acct.step_conservation_residual_m2,
-                "terminal_current_A_m2": acct.terminal_current_A_m2,
-                "max_total_current_spread_A_m2": acct.max_total_current_spread_A_m2,
-            },
-            checks=(gate,),
+            accounting=acct_dict,
+            checks=tuple(checks),
         )
 
     out_arr: NDArray[np.float64] | None = (
@@ -658,6 +686,14 @@ def solve_iodine_bdf_transient(
                 terminal_current_A_m2=float(acc["terminal_current_A_m2"]),
                 max_total_current_spread_A_m2=float(
                     acc["max_total_current_spread_A_m2"]
+                ),
+                in_device_vacancy_m2=(
+                    float(acc["in_device_vacancy_m2"])
+                    if "in_device_vacancy_m2" in acc
+                    else None
+                ),
+                step_vacancy_conservation_residual_m2=float(
+                    acc.get("step_vacancy_conservation_residual_m2", 0.0)
                 ),
             )
         )

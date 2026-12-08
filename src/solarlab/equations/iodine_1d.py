@@ -34,9 +34,17 @@ __all__ = [
     "IodineState1D",
 ]
 
+IODIDE_VACANCY = "iodide_vacancy"
 IODINE_BLOCKS: tuple[str, str, str] = ("iodide", "iodine_atom", "iodine_molecule")
+IODINE_VACANCY_BLOCKS: tuple[str, str, str, str] = (
+    "iodide",
+    "iodine_atom",
+    "iodine_molecule",
+    "iodide_vacancy",
+)
 
 IodineDomainMode = Literal["absorber_blocking", "full_stack_permeable"]
+VacancyMode = Literal["static", "mobile"]
 ContactReactionMode = Literal[
     "none",
     "hole_oxidation_to_I0",
@@ -45,6 +53,7 @@ ContactReactionMode = Literal[
 ]
 
 _DOMAIN_MODES: frozenset[str] = frozenset(get_args(IodineDomainMode))
+_VACANCY_MODES: frozenset[str] = frozenset(get_args(VacancyMode))
 _CONTACT_MODES: frozenset[str] = frozenset(get_args(ContactReactionMode))
 
 
@@ -116,6 +125,8 @@ class IodineState1D:
     total_iodine_inventory_m2: float
     species_inventories_m2: dict[str, float]
     device_sha256: str
+    iodide_vacancy_density_m3: Vector | None = None
+    total_vacancy_inventory_m2: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "u", frozen_array(self.u))
@@ -132,15 +143,21 @@ class IodineState1D:
         )
         n_elec = self.electronic_state.potential_V.size
         m_chem = self.iodide_density_m3.size
-        if self.u.shape != (3 * n_elec + 3 * m_chem,):
+        n_blocks = 4 if self.iodide_vacancy_density_m3 is not None else 3
+        if self.u.shape != (3 * n_elec + n_blocks * m_chem,):
             raise ValueError("iodine state vector shape mismatch")
         if not np.array_equal(self.u[: 3 * n_elec], self.electronic_state.u):
             raise ValueError("iodine state must match its electronic component state")
-        for arr in (
+        species_arrays: list[Vector] = [
             self.iodide_density_m3,
             self.iodine_atom_density_m3,
             self.iodine_molecule_density_m3,
-        ):
+        ]
+        if self.iodide_vacancy_density_m3 is not None:
+            vac_arr = frozen_array(self.iodide_vacancy_density_m3)
+            object.__setattr__(self, "iodide_vacancy_density_m3", vac_arr)
+            species_arrays.append(vac_arr)
+        for arr in species_arrays:
             if arr.shape != (m_chem,) or not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
                 raise ValueError("iodine species densities must be finite and positive")
 
@@ -181,6 +198,12 @@ class CompiledIodineDevice1D:
     steric_site_limit_m3: Vector | None = None
     steric_diffusion_only: bool = True
     volumetric_mol_escape_s_1: Vector | None = None
+    vacancy_mode: VacancyMode = "static"
+    initial_vacancy_m3: Vector | None = None
+    vacancy_map: SpeciesCoordinateMap | None = None
+    vacancy_diffusivity_faces_m2_s: Vector | None = None
+    log_partition_vacancy_faces: Vector | None = None
+    vacancy_site_limit_m3: Vector | None = None
     capabilities: tuple[str, ...] = field(
         default=(
             "classical_1d_electronic_component",
@@ -193,6 +216,8 @@ class CompiledIodineDevice1D:
     def __post_init__(self) -> None:
         if self.domain_mode not in _DOMAIN_MODES:
             raise ContractError("unknown_iodine_domain_mode")
+        if self.vacancy_mode not in _VACANCY_MODES:
+            raise ContractError("unknown_iodine_vacancy_mode")
         indices = integer_indices(self.chem_node_indices)
         m_count = self.chem_geometry.node_count
         n_count = self.electronic_component.node_count
@@ -267,6 +292,69 @@ class CompiledIodineDevice1D:
         ):
             raise ContractError("chem_maps_and_kinetics_must_match_chem_node_count")
 
+        if self.vacancy_mode == "mobile":
+            if (
+                self.initial_vacancy_m3 is None
+                or self.vacancy_map is None
+                or self.vacancy_diffusivity_faces_m2_s is None
+                or self.log_partition_vacancy_faces is None
+            ):
+                raise ContractError("mobile_vacancy_mode_requires_vacancy_arrays_and_map")
+            init_v = frozen_array(self.initial_vacancy_m3)
+            if (
+                init_v.shape != (m_count,)
+                or not np.all(np.isfinite(init_v))
+                or np.any(init_v < 0.0)
+            ):
+                raise ContractError(
+                    "initial_vacancy_m3_must_be_finite_nonnegative_chem_vector"
+                )
+            object.__setattr__(self, "initial_vacancy_m3", init_v)
+
+            dv_faces = frozen_array(self.vacancy_diffusivity_faces_m2_s)
+            if (
+                dv_faces.shape != (faces,)
+                or not np.all(np.isfinite(dv_faces))
+                or np.any(dv_faces < 0.0)
+            ):
+                raise ContractError(
+                    "vacancy_diffusivity_faces_m2_s_must_be_finite_nonnegative_face_vector"
+                )
+            object.__setattr__(self, "vacancy_diffusivity_faces_m2_s", dv_faces)
+
+            lp_vac = frozen_array(self.log_partition_vacancy_faces)
+            if lp_vac.shape != (faces,) or not np.all(np.isfinite(lp_vac)):
+                raise ContractError(
+                    "log_partition_vacancy_faces_must_be_finite_face_vector"
+                )
+            object.__setattr__(self, "log_partition_vacancy_faces", lp_vac)
+
+            if self.vacancy_map.size != m_count:
+                raise ContractError("vacancy_map_must_match_chem_node_count")
+            if self.vacancy_site_limit_m3 is not None:
+                vlim = frozen_array(self.vacancy_site_limit_m3)
+                if vlim.shape != (m_count,) or np.any(vlim <= 0.0):
+                    raise ContractError(
+                        "vacancy_site_limit_m3_must_be_positive_chem_vector"
+                    )
+                object.__setattr__(self, "vacancy_site_limit_m3", vlim)
+        elif (
+            self.initial_vacancy_m3 is not None
+            or self.vacancy_map is not None
+            or self.vacancy_diffusivity_faces_m2_s is not None
+            or self.log_partition_vacancy_faces is not None
+            or self.vacancy_site_limit_m3 is not None
+        ):
+            raise ContractError("static_vacancy_mode_forbids_mobile_vacancy_fields")
+
+    @property
+    def has_mobile_vacancy(self) -> bool:
+        return self.vacancy_mode == "mobile"
+
+    @property
+    def chem_block_names(self) -> tuple[str, ...]:
+        return IODINE_VACANCY_BLOCKS if self.has_mobile_vacancy else IODINE_BLOCKS
+
     @property
     def identity(self) -> str:
         return self.sha256
@@ -281,17 +369,20 @@ class CompiledIodineDevice1D:
 
     @property
     def state_size(self) -> int:
-        return 3 * self.node_count + 3 * self.chem_node_count
+        return 3 * self.node_count + len(self.chem_block_names) * self.chem_node_count
 
     @property
     def chem_slices(self) -> dict[str, slice]:
         base = 3 * self.node_count
         m = self.chem_node_count
-        return {
+        slices = {
             "iodide": slice(base, base + m),
             "iodine_atom": slice(base + m, base + 2 * m),
             "iodine_molecule": slice(base + 2 * m, base + 3 * m),
         }
+        if self.has_mobile_vacancy:
+            slices[IODIDE_VACANCY] = slice(base + 3 * m, base + 4 * m)
+        return slices
 
     @property
     def chem_weight_ratio(self) -> Vector:
@@ -320,11 +411,23 @@ class CompiledIodineDevice1D:
         return math.fsum((weights * (cm + c0 + 2.0 * c2)).tolist())
 
     @property
+    def reference_vacancy_inventory_m2(self) -> float:
+        """Initial represented iodide-vacancy sheet inventory [m^-2]."""
+        weights = self.chem_geometry.cell_measures_m
+        if self.has_mobile_vacancy:
+            assert self.vacancy_map is not None
+            u_init = self.initial_chem_coordinates()
+            m = self.chem_node_count
+            cv = self.vacancy_map.density_m3(u_init[3 * m : 4 * m])
+            return math.fsum((weights * cv).tolist())
+        return math.fsum((weights * self.compensating_donor_m3).tolist())
+
+    @property
     def reference_species_inventories_m2(self) -> dict[str, float]:
         u_init = self.initial_chem_coordinates()
         m = self.chem_node_count
         weights = self.chem_geometry.cell_measures_m
-        return {
+        inventories = {
             "iodide": math.fsum(
                 (weights * self.iodide_map.density_m3(u_init[:m])).tolist()
             ),
@@ -335,6 +438,12 @@ class CompiledIodineDevice1D:
                 (weights * self.mol_map.density_m3(u_init[2 * m : 3 * m])).tolist()
             ),
         }
+        if self.has_mobile_vacancy:
+            assert self.vacancy_map is not None
+            inventories[IODIDE_VACANCY] = math.fsum(
+                (weights * self.vacancy_map.density_m3(u_init[3 * m : 4 * m])).tolist()
+            )
+        return inventories
 
     @property
     def has_open_iodine_loss(self) -> bool:
@@ -383,6 +492,12 @@ class CompiledIodineDevice1D:
         u_minus = self.iodide_map.coordinate_from_density(self.initial_iodide_m3)
         u_atom = self.atom_map.coordinate_from_density(self.initial_atom_m3)
         u_mol = self.mol_map.coordinate_from_density(self.initial_mol_m3)
+        if self.has_mobile_vacancy:
+            assert (
+                self.vacancy_map is not None and self.initial_vacancy_m3 is not None
+            )
+            u_vac = self.vacancy_map.coordinate_from_density(self.initial_vacancy_m3)
+            return frozen_array(np.concatenate((u_minus, u_atom, u_mol, u_vac)))
         return frozen_array(np.concatenate((u_minus, u_atom, u_mol)))
 
     def initial_coordinates(
@@ -438,8 +553,80 @@ class CompiledIodineDevice1D:
             raise FloatingPointError("trial densities outside positive finite domain")
         return phi, n, p, cm, c0, c2, mm, m0, m2
 
-    def charge_ledger(self, n: Vector, p: Vector, c_minus_m3: Vector) -> ChargeLedger:
+    def vacancy_density_and_tangent(self, u: ArrayLike) -> tuple[Vector, Vector]:
+        """Return ``(c_V, dc_V/du_V)`` in mobile mode or static background otherwise."""
+        if not self.has_mobile_vacancy:
+            return (
+                self.compensating_donor_m3,
+                frozen_array(np.zeros(self.chem_node_count, dtype=np.float64)),
+            )
+        assert self.vacancy_map is not None
+        vec = np.asarray(u, dtype=np.float64)
+        if vec.shape != (self.state_size,) or not np.all(np.isfinite(vec)):
+            raise ValueError("iodine coordinates must be finite of shape (state_size,)")
+        cv, mv = self.vacancy_map.density_and_tangent_m3(
+            vec[self.chem_slices[IODIDE_VACANCY]]
+        )
+        if not np.all(np.isfinite(cv)) or np.any(cv <= 0.0) or not np.all(np.isfinite(mv)):
+            raise FloatingPointError("trial vacancy densities outside positive finite domain")
+        return cv, mv
+
+    def species_densities_and_tangents(
+        self,
+        u: ArrayLike,
+        *,
+        voltage_V: float = 0.0,
+    ) -> tuple[Vector, Vector, Vector, dict[str, Vector], dict[str, Vector]]:
+        """Dimension-agnostic ``(phi, n, p, densities, tangents)`` across 3M or 4M."""
+        phi, n, p, cm, c0, c2, mm, m0, m2 = self.fields_and_tangents(
+            u, voltage_V=voltage_V
+        )
+        densities: dict[str, Vector] = {
+            "iodide": cm,
+            "iodine_atom": c0,
+            "iodine_molecule": c2,
+        }
+        tangents: dict[str, Vector] = {
+            "iodide": mm,
+            "iodine_atom": m0,
+            "iodine_molecule": m2,
+        }
+        if self.has_mobile_vacancy:
+            cv, mv = self.vacancy_density_and_tangent(u)
+            densities[IODIDE_VACANCY] = cv
+            tangents[IODIDE_VACANCY] = mv
+        return phi, n, p, densities, tangents
+
+    def charge_ledger(
+        self,
+        n: Vector,
+        p: Vector,
+        c_minus_m3: Vector,
+        c_vacancy_m3: Vector | None = None,
+    ) -> ChargeLedger:
         component = self.electronic_component.charge_ledger(n, p)
+        if self.has_mobile_vacancy:
+            zero_bg = frozen_array(np.zeros(self.node_count, dtype=np.float64))
+            iodide_entry = ChargeEntry(
+                "iodide",
+                "iodine_chemistry",
+                -1,
+                self.project_chem_density(c_minus_m3),
+                zero_bg,
+                group="iodine_space_charge",
+            )
+            ledger = component.with_entry(iodide_entry)
+            if c_vacancy_m3 is not None:
+                vac_entry = ChargeEntry(
+                    IODIDE_VACANCY,
+                    "iodine_chemistry",
+                    +1,
+                    self.project_chem_density(c_vacancy_m3),
+                    zero_bg,
+                    group="iodine_space_charge",
+                )
+                ledger = ledger.with_entry(vac_entry)
+            return ledger
         iodide_entry = ChargeEntry(
             "iodide",
             "iodine_chemistry",
@@ -461,6 +648,17 @@ class CompiledIodineDevice1D:
         inv_atom = math.fsum((w * c0).tolist())
         inv_mol = math.fsum((w * c2).tolist())
         total_inv = math.fsum((w * (cm + c0 + 2.0 * c2)).tolist())
+        species_inv: dict[str, float] = {
+            "iodide": inv_minus,
+            "iodine_atom": inv_atom,
+            "iodine_molecule": inv_mol,
+        }
+        cv: Vector | None = None
+        inv_vac: float | None = None
+        if self.has_mobile_vacancy:
+            cv, _ = self.vacancy_density_and_tangent(vec)
+            inv_vac = math.fsum((w * cv).tolist())
+            species_inv[IODIDE_VACANCY] = inv_vac
         return IodineState1D(
             u=vec,
             electronic_state=elec_state,
@@ -468,10 +666,8 @@ class CompiledIodineDevice1D:
             iodine_atom_density_m3=c0,
             iodine_molecule_density_m3=c2,
             total_iodine_inventory_m2=total_inv,
-            species_inventories_m2={
-                "iodide": inv_minus,
-                "iodine_atom": inv_atom,
-                "iodine_molecule": inv_mol,
-            },
+            species_inventories_m2=species_inv,
             device_sha256=self.sha256,
+            iodide_vacancy_density_m3=cv,
+            total_vacancy_inventory_m2=inv_vac,
         )

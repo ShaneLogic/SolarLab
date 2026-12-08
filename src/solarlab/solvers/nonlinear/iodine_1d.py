@@ -20,13 +20,17 @@ from solarlab.equations.assembly.iodine_1d import (
     AssembledIodine1DProblem,
     iodine_system,
 )
-from solarlab.equations.iodine_1d import CompiledIodineDevice1D, IodineState1D
+from solarlab.equations.iodine_1d import (
+    IODIDE_VACANCY,
+    CompiledIodineDevice1D,
+    IodineState1D,
+)
 from solarlab.solvers.nonlinear._iodine_common import (
-    _carrier_density_basin_lift,
-    _harmonic_voltage_lift,
-    _poisson_weights_with_ions,
-    _positive_species_gate,
+    carrier_density_basin_lift,
+    harmonic_voltage_lift,
     iodine_convergence_norm,
+    poisson_weights_with_ions,
+    positive_species_gate,
     solve_frozen_chemistry_electronic_1d,
 )
 from solarlab.solvers.nonlinear.newton import (
@@ -112,7 +116,7 @@ def iodine_steady_newton_settings(
     n_chem_blocks = len(slices)
     weights: NDArray[np.float64] = np.empty(device.state_size, dtype=np.float64)
 
-    weights[:n_count] = _poisson_weights_with_ions(device) / options.poisson_tolerance
+    weights[:n_count] = poisson_weights_with_ions(device) / options.poisson_tolerance
     weights[n_count : 3 * n_count] = (
         2.0 * n_count * Q / options.continuity_tolerance_A_m2
     )
@@ -129,6 +133,8 @@ def iodine_steady_newton_settings(
     if device.is_unreactive_limit:
         sp_refs = device.reference_species_inventories_m2
         for sp, sl in slices.items():
+            if sp == IODIDE_VACANCY:
+                continue
             ref_sp = max(sp_refs[sp], 1.0)
             weights[sl.start + inventory_node] = 1.0 / (
                 options.inventory_relative_tolerance * ref_sp
@@ -136,17 +142,38 @@ def iodine_steady_newton_settings(
     else:
         weights[slices["iodide"].start + inventory_node] = inv_weight
 
+    if device.has_mobile_vacancy:
+        assert (
+            device.vacancy_diffusivity_faces_m2_s is not None
+            and device.initial_vacancy_m3 is not None
+        )
+        vac_sl = slices[IODIDE_VACANCY]
+        if np.all(device.vacancy_diffusivity_faces_m2_s == 0.0):
+            ref_cv = np.maximum(device.initial_vacancy_m3, 1.0)
+            weights[vac_sl] = 1.0 / (options.inventory_relative_tolerance * ref_cv)
+        else:
+            vac_ref = max(device.reference_vacancy_inventory_m2, 1.0)
+            weights[vac_sl.start + inventory_node] = 1.0 / (
+                options.inventory_relative_tolerance * vac_ref
+            )
+
     iodide_step = (
         10.0 if device.steric_site_limit_m3 is not None else options.chem_coordinate_step
     )
-    max_step = np.concatenate(
-        (
-            np.full(n_count, options.potential_step_V),
-            np.full(2 * n_count, options.quasi_fermi_step),
-            np.full(m_count, iodide_step),
-            np.full((n_chem_blocks - 1) * m_count, options.chem_coordinate_step),
+    step_parts = [
+        np.full(n_count, options.potential_step_V),
+        np.full(2 * n_count, options.quasi_fermi_step),
+        np.full(m_count, iodide_step),
+        np.full(2 * m_count, options.chem_coordinate_step),
+    ]
+    if device.has_mobile_vacancy:
+        vac_step = (
+            10.0
+            if device.vacancy_site_limit_m3 is not None
+            else options.chem_coordinate_step
         )
-    )
+        step_parts.append(np.full(m_count, vac_step))
+    max_step = np.concatenate(step_parts)
     budget = SolveBudget(
         max_iterations=options.max_iterations,
         max_residual_evaluations=options.max_iterations * (options.max_backtracks + 2),
@@ -164,7 +191,7 @@ def iodine_steady_newton_settings(
         tolerance=1.0,
         step_control=StepControl(max_step, lower=lower),
         budget=budget,
-        gates=(_positive_species_gate(device, voltage_V),),
+        gates=(positive_species_gate(device, voltage_V),),
         reuse_jacobian=False,
     )
 
@@ -235,13 +262,17 @@ def _local_steady_iodine_coordinates(
     c2 = np.maximum(q2 * (cm * cm), floor_2 * 1.0e-3)
     cm = np.maximum(c_tot - c0 - 2.0 * c2, c_tot * 0.5)
 
-    u_chem = np.concatenate(
-        (
-            device.iodide_map.coordinate_from_density(cm),
-            device.atom_map.coordinate_from_density(c0),
-            device.mol_map.coordinate_from_density(c2),
+    chem_parts = [
+        device.iodide_map.coordinate_from_density(cm),
+        device.atom_map.coordinate_from_density(c0),
+        device.mol_map.coordinate_from_density(c2),
+    ]
+    if device.has_mobile_vacancy:
+        assert device.vacancy_map is not None and device.initial_vacancy_m3 is not None
+        chem_parts.append(
+            device.vacancy_map.coordinate_from_density(device.initial_vacancy_m3)
         )
-    )
+    u_chem = np.concatenate(chem_parts)
     return frozen_array(np.concatenate((elec_u, u_chem)))
 
 
@@ -266,6 +297,29 @@ def _poisson_boltzmann_dark_seed(device: CompiledIodineDevice1D) -> Vector:
     k_part_2 = np.exp(
         np.concatenate(([0.0], np.cumsum(device.log_partition_mol_faces)))
     )
+    mobile_vac = device.has_mobile_vacancy
+    vac_diffuses = False
+    k_part_v: NDArray[np.float64] = np.ones_like(k_part_m)
+    m_vac = 0.0
+    cv_fixed: NDArray[np.float64] | None = None
+    if mobile_vac:
+        assert (
+            device.vacancy_diffusivity_faces_m2_s is not None
+            and device.log_partition_vacancy_faces is not None
+            and device.vacancy_map is not None
+            and device.initial_vacancy_m3 is not None
+        )
+        vac_diffuses = bool(np.all(device.vacancy_diffusivity_faces_m2_s > 0.0))
+        k_part_v = np.exp(
+            np.concatenate(([0.0], np.cumsum(device.log_partition_vacancy_faces)))
+        )
+        m_vac = device.reference_vacancy_inventory_m2
+        u_ref = device.initial_chem_coordinates()
+        m_c = device.chem_node_count
+        cv_fixed = np.asarray(
+            device.vacancy_map.density_m3(u_ref[3 * m_c : 4 * m_c]), dtype=np.float64
+        )
+
     m_tot = device.reference_iodine_inventory_m2
     m_minus_only = device.reference_species_inventories_m2["iodide"]
     j_disp = comp.poisson.jacobian().toarray()
@@ -308,13 +362,31 @@ def _poisson_boltzmann_dark_seed(device: CompiledIodineDevice1D) -> Vector:
             alpha = m_minus_only / z_norm
             d_alpha_dphi = -(alpha / z_norm) * (w_chem * bm / vt)
         cm = alpha * bm
-        rho = device.charge_ledger(n, p, cm).space_charge_C_m3()
+
+        cv: NDArray[np.float64] | None = None
+        bv: NDArray[np.float64] | None = None
+        d_alpha_v_dphi: NDArray[np.float64] | None = None
+        if mobile_vac:
+            if vac_diffuses:
+                phi_ref_min = float(np.min(phi[idx]))
+                bv = k_part_v * np.exp(-(phi[idx] - phi_ref_min) / vt)
+                zv_norm = max(float(np.sum(w_chem * bv)), 1.0e-30)
+                alpha_v = m_vac / zv_norm
+                cv = alpha_v * bv
+                d_alpha_v_dphi = (alpha_v / zv_norm) * (w_chem * bv / vt)
+            else:
+                assert cv_fixed is not None
+                cv = cv_fixed
+
+        rho = device.charge_ledger(n, p, cm, c_vacancy_m3=cv).space_charge_C_m3()
         f_phi = comp.poisson.residual(phi, rho, l_pot, r_pot)
         if float(np.max(np.abs(f_phi[1:-1]))) < 1.0e-13:
             break
         j_pb = j_disp.copy()
         diag_sc = -Q * w_e * (n + p) / vt
         diag_sc[idx] -= Q * w_e[idx] * ratio * cm / vt
+        if mobile_vac and vac_diffuses and cv is not None:
+            diag_sc[idx] -= Q * w_e[idx] * ratio * cv / vt
         diag_sc[0] = 0.0
         diag_sc[-1] = 0.0
         j_pb += np.diag(diag_sc)
@@ -324,9 +396,74 @@ def _poisson_boltzmann_dark_seed(device: CompiledIodineDevice1D) -> Vector:
         if int(idx[-1]) == n_count - 1:
             row_vec[-1] = 0.0
         j_pb[np.ix_(idx, idx)] += np.outer(row_vec, d_alpha_dphi)
+        if (
+            mobile_vac
+            and vac_diffuses
+            and bv is not None
+            and d_alpha_v_dphi is not None
+        ):
+            row_vec_v = Q * w_e[idx] * ratio * bv
+            if int(idx[0]) == 0:
+                row_vec_v[0] = 0.0
+            if int(idx[-1]) == n_count - 1:
+                row_vec_v[-1] = 0.0
+            j_pb[np.ix_(idx, idx)] += np.outer(row_vec_v, d_alpha_v_dphi)
         dphi = -np.linalg.solve(j_pb, f_phi)
-        step = min(1.0, 0.15 / max(float(np.max(np.abs(dphi))), 1.0e-30))
-        phi = phi + step * dphi
+        if mobile_vac and vac_diffuses:
+            # Coupled two-ion sinh-like Poisson-Boltzmann requires thermal-voltage
+            # step capping and monotone residual backtracking to avoid 2-cycles.
+            norm0 = float(np.linalg.norm(f_phi[1:-1]))
+            step = min(1.0, (2.0 * vt) / max(float(np.max(np.abs(dphi))), 1.0e-30))
+            for _ in range(12):
+                phi_try = phi + step * dphi
+                u_e_try = np.concatenate((phi_try, np.zeros(2 * n_count)))
+                _, n_try, p_try = comp.fields(u_e_try, voltage_V=0.0)
+                bm_try = k_part_m * np.exp(
+                    (phi_try[idx] - float(np.max(phi_try[idx]))) / vt
+                )
+                if use_weg:
+                    assert kin.n_1_iodine_m3 is not None
+                    act_try = kin.n_1_iodine_m3 > 0.0
+                    fa_try = int(np.flatnonzero(act_try)[0])
+                    b0u_try = float(
+                        (bm_try[fa_try] * kin.n_1_iodine_m3[fa_try])
+                        / (n_try[idx[fa_try]] * k_part_0[fa_try])
+                    )
+                    b0_try = b0u_try * k_part_0
+                    kd0_try = float(kin.K_diss_m3[fa_try]) / (
+                        (k_part_0[fa_try] ** 2) / k_part_2[fa_try]
+                    )
+                    b2_try = ((b0u_try * b0u_try) / kd0_try) * k_part_2
+                    a1_try = float(np.sum(w_chem * (bm_try + b0_try)))
+                    q2_try = float(np.sum(2.0 * w_chem * b2_try))
+                    disc_try = math.sqrt(a1_try * a1_try + 4.0 * q2_try * m_tot)
+                    alpha_try = (
+                        (2.0 * m_tot) / (a1_try + disc_try)
+                        if (a1_try + disc_try) > 0.0
+                        else 0.0
+                    )
+                else:
+                    alpha_try = m_minus_only / max(
+                        float(np.sum(w_chem * bm_try)), 1.0e-30
+                    )
+                cm_try = alpha_try * bm_try
+                bv_try = k_part_v * np.exp(
+                    -(phi_try[idx] - float(np.min(phi_try[idx]))) / vt
+                )
+                cv_try = (
+                    m_vac / max(float(np.sum(w_chem * bv_try)), 1.0e-30)
+                ) * bv_try
+                rho_try = device.charge_ledger(
+                    n_try, p_try, cm_try, c_vacancy_m3=cv_try
+                ).space_charge_C_m3()
+                f_try = comp.poisson.residual(phi_try, rho_try, l_pot, r_pot)
+                if float(np.linalg.norm(f_try[1:-1])) < norm0:
+                    break
+                step *= 0.5
+            phi = phi + step * dphi
+        else:
+            step = min(1.0, 0.15 / max(float(np.max(np.abs(dphi))), 1.0e-30))
+            phi = phi + step * dphi
 
     u_e = np.concatenate((phi, np.zeros(2 * n_count)))
     _, n, _ = comp.fields(u_e, voltage_V=0.0)
@@ -356,16 +493,24 @@ def _poisson_boltzmann_dark_seed(device: CompiledIodineDevice1D) -> Vector:
         cm = np.maximum((m_minus_only / z_norm) * bm, 1.0)
         c0 = np.maximum(device.initial_atom_m3, 1.0)
         c2 = np.maximum(device.initial_mol_m3, 1.0)
-    return frozen_array(
-        np.concatenate(
-            (
-                u_e,
-                device.iodide_map.coordinate_from_density(cm),
-                device.atom_map.coordinate_from_density(c0),
-                device.mol_map.coordinate_from_density(c2),
-            )
-        )
-    )
+
+    out_parts = [
+        u_e,
+        device.iodide_map.coordinate_from_density(cm),
+        device.atom_map.coordinate_from_density(c0),
+        device.mol_map.coordinate_from_density(c2),
+    ]
+    if mobile_vac:
+        assert device.vacancy_map is not None
+        if vac_diffuses:
+            bv = k_part_v * np.exp(-(phi[idx] - float(np.min(phi[idx]))) / vt)
+            zv_norm = max(float(np.sum(w_chem * bv)), 1.0e-30)
+            cv_out = np.maximum((m_vac / zv_norm) * bv, 1.0)
+        else:
+            assert cv_fixed is not None
+            cv_out = np.maximum(cv_fixed, 1.0)
+        out_parts.append(device.vacancy_map.coordinate_from_density(cv_out))
+    return frozen_array(np.concatenate(out_parts))
 
 
 def solve_iodine_steady_state(
@@ -384,7 +529,7 @@ def solve_iodine_steady_state(
     unconstrained = iodine_system(device, constrained_steady=False)
 
     if initial_u is None:
-        if device.steric_site_limit_m3 is None:
+        if device.steric_site_limit_m3 is None and device.vacancy_site_limit_m3 is None:
             u_curr = _poisson_boltzmann_dark_seed(device)
         else:
             eq_seed = solve_equilibrium(
@@ -433,7 +578,7 @@ def solve_iodine_steady_state(
     ]
     while stage_stack:
         v_step, g_step, depth = stage_stack.pop()
-        u_trial = _harmonic_voltage_lift(device, u_curr, prev_v, v_step)
+        u_trial = harmonic_voltage_lift(device, u_curr, prev_v, v_step)
         prob = AssembledConstrainedIodine1DProblem(
             device=device,
             voltage_V=v_step,
@@ -442,7 +587,7 @@ def solve_iodine_steady_state(
             binding=system,
         )
         if g_step > prev_g:
-            u_trial = _carrier_density_basin_lift(
+            u_trial = carrier_density_basin_lift(
                 CallableProblem(prob.residual, prob.jacobian),
                 device,
                 u_trial,

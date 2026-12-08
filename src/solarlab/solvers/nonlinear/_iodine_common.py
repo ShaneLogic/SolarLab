@@ -19,7 +19,7 @@ from solarlab.contracts import Vector, frozen_array
 from solarlab.contracts.units import ELEMENTARY_CHARGE_C as Q
 from solarlab.equations.assembly.iodine_1d import IodineSystem
 from solarlab.equations.dc_1d import DC1DProblem
-from solarlab.equations.iodine_1d import CompiledIodineDevice1D
+from solarlab.equations.iodine_1d import IODIDE_VACANCY, CompiledIodineDevice1D
 from solarlab.solvers.nonlinear.newton import NewtonSettings, factorize, solve_newton
 from solarlab.solvers.nonlinear.problem import (
     CallableProblem,
@@ -38,13 +38,28 @@ from solarlab.solvers.nonlinear.production import (
 )
 from solarlab.solvers.nonlinear.steady_1d import SteadyStateError
 
+__all__ = [
+    "carrier_density_basin_lift",
+    "harmonic_voltage_lift",
+    "inferred_voltage_V",
+    "iodine_convergence_norm",
+    "poisson_weights_with_ions",
+    "positive_species_gate",
+    "solve_frozen_chemistry_electronic_1d",
+]
 
-def _poisson_weights_with_ions(device: CompiledIodineDevice1D) -> np.ndarray:
+
+def poisson_weights_with_ions(device: CompiledIodineDevice1D) -> np.ndarray:
     comp = device.electronic_component
     count = comp.node_count
     v_ref = max(abs(comp.built_in_potential_V), comp.thermal_voltage_V)
-    ion_bg = device.project_chem_density(device.compensating_donor_m3)
-    ion_peak = float(np.max(device.initial_iodide_m3)) * 0.1
+    pos_bg = (
+        device.initial_vacancy_m3
+        if device.has_mobile_vacancy and device.initial_vacancy_m3 is not None
+        else device.compensating_donor_m3
+    )
+    ion_bg = device.project_chem_density(pos_bg)
+    ion_peak = max(float(np.max(device.initial_iodide_m3)), float(np.max(pos_bg))) * 0.1
     d_ref = np.maximum(
         np.maximum(
             comp.parameters.acceptor_density_m3[1:-1],
@@ -82,10 +97,18 @@ def iodine_convergence_norm(
                 pointwise[offset + node] = True
     if constrained_steady:
         if device.is_unreactive_limit:
-            for sl in chem_slices.values():
-                pointwise[sl.start + inventory_node] = True
+            for sp, sl in chem_slices.items():
+                if sp != IODIDE_VACANCY:
+                    pointwise[sl.start + inventory_node] = True
         else:
             pointwise[chem_slices["iodide"].start + inventory_node] = True
+        if device.has_mobile_vacancy:
+            assert device.vacancy_diffusivity_faces_m2_s is not None
+            vac_sl = chem_slices[IODIDE_VACANCY]
+            if np.all(device.vacancy_diffusivity_faces_m2_s == 0.0):
+                pointwise[vac_sl] = True
+            else:
+                pointwise[vac_sl.start + inventory_node] = True
 
     def norm(scaled_residual: NDArray[np.float64]) -> float:
         vals = np.asarray(scaled_residual, dtype=np.float64)
@@ -104,7 +127,7 @@ def iodine_convergence_norm(
     return norm
 
 
-def _positive_species_gate(
+def positive_species_gate(
     device: CompiledIodineDevice1D, voltage_V: float
 ) -> PhysicalGate:
     def check(u: Vector) -> GateOutcome:
@@ -112,6 +135,10 @@ def _positive_species_gate(
             phi, n, p, cm, c0, c2, _, _, _ = device.fields_and_tangents(
                 u, voltage_V=voltage_V
             )
+            vac_ok = True
+            if device.has_mobile_vacancy:
+                cv, _ = device.vacancy_density_and_tangent(u)
+                vac_ok = bool(np.all(np.isfinite(cv)) and np.all(cv > 0.0))
         except (ValueError, FloatingPointError):
             return GateOutcome("positive_finite_densities", False, math.inf, 0.5)
         ok = bool(
@@ -121,13 +148,14 @@ def _positive_species_gate(
             and np.all(cm > 0.0)
             and np.all(c0 > 0.0)
             and np.all(c2 > 0.0)
+            and vac_ok
         )
         return GateOutcome("positive_finite_densities", ok, 0.0 if ok else 1.0, 0.5)
 
     return check
 
 
-def _carrier_density_basin_lift(
+def carrier_density_basin_lift(
     problem: SteadyProblem,
     device: CompiledIodineDevice1D,
     u: Vector,
@@ -171,14 +199,14 @@ def _carrier_density_basin_lift(
     return frozen_array(u_cur)
 
 
-def _inferred_voltage_V(device: CompiledIodineDevice1D, u: Vector) -> float:
+def inferred_voltage_V(device: CompiledIodineDevice1D, u: Vector) -> float:
     comp = device.electronic_component
     n_c = comp.node_count
     dphi_contacts = float(u[n_c - 1] - u[0])
     return float((comp.built_in_potential_V - dphi_contacts) / comp.voltage_polarity)
 
 
-def _harmonic_voltage_lift(
+def harmonic_voltage_lift(
     device: CompiledIodineDevice1D, u: Vector, v_from: float, v_to: float
 ) -> Vector:
     if v_to == v_from:
@@ -220,7 +248,7 @@ def solve_frozen_chemistry_electronic_1d(
     n_elec = 3 * n_c
     u_chem = np.array(u[n_elec:], dtype=np.float64, copy=True)
     v_from = (
-        _inferred_voltage_V(device, u)
+        inferred_voltage_V(device, u)
         if prev_voltage_V is None
         else float(prev_voltage_V)
     )
@@ -234,7 +262,7 @@ def solve_frozen_chemistry_electronic_1d(
         continuity_tolerance_A_m2=2.0e-6,
         contact_log_tolerance=1.0e-11,
     ).row_weights.copy()
-    weights[:n_c] = _poisson_weights_with_ions(device) / 5.0e-9
+    weights[:n_c] = poisson_weights_with_ions(device) / 5.0e-9
     steps = production_coordinates(
         comp,
         potential_step_V=0.15,
@@ -252,11 +280,16 @@ def solve_frozen_chemistry_electronic_1d(
         comp, convergence_policy=POISSON_CONTACT_BALANCE_V1
     )
 
-    # Static space-charge contribution of frozen iodide profile in interior Gauss cells
+    # Static space-charge contribution of frozen iodide/vacancy profiles in interior Gauss cells
     _, _, _, cm_frozen, _, _, _, _, _ = device.fields_and_tangents(u, voltage_V=v_from)
+    cv_frozen = (
+        device.vacancy_density_and_tangent(u)[0]
+        if device.has_mobile_vacancy
+        else device.compensating_donor_m3
+    )
     w_e = comp.geometry.cell_measures_m
     net_ion_m3 = device.project_chem_density(cm_frozen) - device.project_chem_density(
-        device.compensating_donor_m3
+        cv_frozen
     )
     static_ion_gauss: NDArray[np.float64] = np.zeros(n_c, dtype=np.float64)
     static_ion_gauss[1:-1] = -Q * w_e[1:-1] * net_ion_m3[1:-1]
@@ -294,7 +327,7 @@ def solve_frozen_chemistry_electronic_1d(
     ]
     while stack:
         vs, gs, depth = stack.pop()
-        u_try = _harmonic_voltage_lift(device, u_cur, cur_v, vs)
+        u_try = harmonic_voltage_lift(device, u_cur, cur_v, vs)
         dc_prob = DC1DProblem(comp, vs, gs)
 
         def _f_e(ue: Vector, _dp: DC1DProblem = dc_prob) -> Vector:
@@ -318,7 +351,7 @@ def solve_frozen_chemistry_electronic_1d(
                     )
                 )
 
-            u_try = _carrier_density_basin_lift(
+            u_try = carrier_density_basin_lift(
                 CallableProblem(_f_full, _j_full), device, u_try, vs
             )
 

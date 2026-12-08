@@ -36,20 +36,36 @@ from typing import Any, TypeAlias, cast
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
-from scipy.sparse import csc_matrix
+from scipy.sparse import csc_matrix, lil_matrix
 
+from solarlab.contracts import ContractError
 from solarlab.contracts.units import ELEMENTARY_CHARGE_C as Q
+from solarlab.equations.assembly.iodine_1d import (
+    IODIDE,
+    POTENTIAL,
+    AssembledConstrainedIodine1DProblem,
+    AssembledIodine1DProblem,
+    iodine_system,
+)
+from solarlab.equations.assembly.iodine_vacancy_terms import IODIDE_VACANCY
 from solarlab.equations.assembly.ionic_1d import AssembledIonic1DProblem, AssembledMultipleIonic1DProblem
 from solarlab.equations.assembly.quasi_fermi import quasi_fermi_potential_tangents
-from solarlab.equations.dc_1d import CapabilityError
+from solarlab.equations.dc_1d import CapabilityError, DC1DProblem
+from solarlab.equations.iodine_1d import CompiledIodineDevice1D, IodineState1D
 from solarlab.equations.ionic_1d import CompiledIonicDevice1D, IonicState1D
 from solarlab.equations.ionic_closure import declared_immobile_profiles, immobile_profile_binding
 from solarlab.equations.multiple_ionic_1d import CompiledMultipleIonicDevice1D, MultipleIonicState1D
 from solarlab.physics.ions import DIFFUSION_ONLY_STERIC_V1, ion_face_flux_jacobian
 
 __all__ = [
-    "AssembledACSystem", "AssembledIonicSmallSignal1D", "AssembledMultipleIonicSmallSignal1D",
-    "RowOperation", "assembled_ionic_small_signal", "assembled_multiple_ionic_small_signal",
+    "AssembledACSystem",
+    "AssembledIodineSmallSignal1D",
+    "AssembledIonicSmallSignal1D",
+    "AssembledMultipleIonicSmallSignal1D",
+    "RowOperation",
+    "assembled_iodine_small_signal",
+    "assembled_ionic_small_signal",
+    "assembled_multiple_ionic_small_signal",
 ]
 
 SCHEMA = "solarlab.assembled_small_signal.v1"
@@ -853,3 +869,438 @@ def assembled_multiple_ionic_small_signal(compiled: CompiledMultipleIonicDevice1
     return AssembledMultipleIonicSmallSignal1D(AssembledMultipleIonic1DProblem(compiled, state.voltage_V,
                                                                                generation_scale),
                                                state, coordinate_form)
+
+
+def _iodine_carrier_flux_perturbation_m2_s(
+    problem: AssembledIodine1DProblem,
+    state: IodineState1D,
+    fixed_x: ComplexVector,
+) -> tuple[ComplexVector, ComplexVector]:
+    """Perturbed interior electron and hole particle fluxes [m^-2 s^-1]."""
+    comp = problem.device.electronic_component
+    n_c = problem.device.node_count
+    u_0 = state.u[: 3 * n_c]
+    cf = problem.carrier_fluxes(state.u)
+    vt = comp.thermal_voltage_V
+    e_state = state.electronic_state
+    ft = None if comp.field_transport is None else comp.field_transport.evaluate(u_0[:n_c])
+
+    out: list[ComplexVector] = []
+    for offset, dens, flux_obj, sign in (
+        (n_c, e_state.electron_density_m3, cf.electron, 1.0),
+        (2 * n_c, e_state.hole_density_m3, cf.hole, -1.0),
+    ):
+        drive = sign * np.diff(u_0[offset : offset + n_c])
+        left_phi, _ = quasi_fermi_potential_tangents(flux_obj, drive, sign, vt)
+        if ft is not None:
+            diff = (
+                ft.electron_diffusivity_m2_s
+                if offset == n_c
+                else ft.hole_diffusivity_m2_s
+            )
+            ddiff = (
+                ft.electron_d_diffusivity_d_field
+                if offset == n_c
+                else ft.hole_d_diffusivity_d_field
+            )
+            left_phi = left_phi + (flux_obj.flux / diff) * ddiff / np.diff(comp.nodes_m)
+        left_z = sign * flux_obj.left_density_derivative * dens[:-1]
+        df = (
+            left_phi * (fixed_x[: n_c - 1] - fixed_x[1:n_c])
+            + left_z
+            * (fixed_x[offset : offset + n_c - 1] - fixed_x[offset + 1 : offset + n_c])
+            + sign
+            * flux_obj.flux
+            * (fixed_x[offset + 1 : offset + n_c] + fixed_x[1:n_c] / vt)
+        )
+        out.append(np.asarray(df, dtype=np.complex128))
+    return out[0], out[1]
+
+
+def _iodine_charged_species_flux_perturbation_m2_s(
+    problem: AssembledIodine1DProblem,
+    state: IodineState1D,
+    fixed_x: ComplexVector,
+    species: str,
+    chem_mode: str,
+) -> ComplexVector:
+    """Perturbed interior charged chemical flux embedded on all ``N - 1`` faces."""
+    dev = problem.device
+    n_c = dev.node_count
+    out: ComplexVector = np.zeros(n_c - 1, dtype=np.complex128)
+    if chem_mode == "frozen":
+        return out
+    assert problem.binding is not None
+    ev_state = problem.binding.assembler.state(state.u, problem.inputs)
+    if ev_state is None:
+        raise FloatingPointError(f"inadmissible operating state in {species} AC flux")
+    _, left, right = problem.binding.chem_transports[species].flux_evaluation(
+        ev_state, derivatives=True
+    )
+    idx = dev.chem_node_indices
+    x_phi_chem = fixed_x[idx]
+    x_sp = fixed_x[dev.chem_slices[species]]
+    d_flux_chem = (
+        np.asarray(left[POTENTIAL], dtype=np.float64) * x_phi_chem[:-1]
+        + np.asarray(right[POTENTIAL], dtype=np.float64) * x_phi_chem[1:]
+        + np.asarray(left[species], dtype=np.float64) * x_sp[:-1]
+        + np.asarray(right[species], dtype=np.float64) * x_sp[1:]
+    )
+    start = int(idx[0])
+    out[start : start + d_flux_chem.size] = d_flux_chem
+    return out
+
+
+@dataclass(frozen=True)
+class AssembledIodineSmallSignal1D:
+    """Unified AC operator for 3-species and 4-species mobile-vacancy iodine stacks.
+
+    Linearizes the assembled ``(phi, n, p, I^-, I^0, I_2[, V_I^+])`` DAE once
+    around an operating state and produces explicit :class:`AssembledACSystem`
+    frequency systems with recorded :class:`RowOperation` provenance.
+    """
+
+    problem: AssembledIodine1DProblem
+    operating_state: IodineState1D
+    inventory_node: int = 0
+    coordinate_form: str = FIXED_REFERENCE
+    jacobian: csc_matrix = field(init=False, repr=False)
+    storage_jacobian: csc_matrix = field(init=False, repr=False)
+    coordinate_lift_per_V: Vector = field(init=False, repr=False)
+    working_state_digest: str = field(init=False)
+    working_state_identity: str = field(init=False)
+    identity: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.problem, AssembledIodine1DProblem) or not isinstance(
+            self.operating_state, IodineState1D
+        ):
+            raise ValueError(
+                "iodine AC requires an AssembledIodine1DProblem and bound IodineState1D"
+            )
+        if self.coordinate_form != FIXED_REFERENCE:
+            raise ValueError(
+                "iodine AC currently supports only fixed_reference_v1 representation"
+            )
+        device, state = self.problem.device, self.operating_state
+        if state.device_sha256 != device.identity:
+            raise ContractError("iodine_ac_state_device_mismatch")
+        if state.voltage_V != self.problem.voltage_V:
+            raise ValueError("iodine AC state voltage must match problem operating voltage")
+        comp = device.electronic_component
+        if any(ch.kind != "fixed_reservoir" for ch in comp.channels):
+            raise CapabilityError(
+                "iodine small-signal AC currently requires fixed_reservoir carrier contacts"
+            )
+        if not 0 <= int(self.inventory_node) < device.chem_node_count:
+            raise ValueError("inventory_node must index a chemical domain node")
+
+        object.__setattr__(self, "jacobian", self.problem.jacobian(state.u))
+        object.__setattr__(
+            self, "storage_jacobian", self.problem.storage_jacobian(state.u)
+        )
+        lift: Vector = np.zeros(device.state_size, dtype=np.float64)
+        lift.setflags(write=False)
+        object.__setattr__(self, "coordinate_lift_per_V", lift)
+
+        digest = sha256(np.asarray(state.u, dtype=np.float64).tobytes()).hexdigest()
+        object.__setattr__(self, "working_state_digest", digest)
+        object.__setattr__(
+            self,
+            "working_state_identity",
+            sha256(
+                json.dumps(
+                    (
+                        device.identity,
+                        float(state.voltage_V).hex(),
+                        float(self.problem.generation_scale).hex(),
+                        digest,
+                    )
+                ).encode()
+            ).hexdigest(),
+        )
+        assert self.problem.binding is not None
+        object.__setattr__(
+            self,
+            "identity",
+            sha256(
+                json.dumps(
+                    [
+                        SCHEMA,
+                        "iodine_1d",
+                        self.problem.binding.identity,
+                        self.working_state_identity,
+                        self.coordinate_form,
+                        int(self.inventory_node),
+                    ],
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest(),
+        )
+
+    @property
+    def device(self) -> CompiledIodineDevice1D:
+        return self.problem.device
+
+    @property
+    def coordinate_representation(self) -> str:
+        return self.coordinate_form
+
+    def system(
+        self,
+        frequency_Hz: float,
+        *,
+        voltage_phasor_V: complex = 1.0,
+        chem_mode: str = "mobile",
+    ) -> AssembledACSystem:
+        """Assemble one frequency-bound :class:`AssembledACSystem`."""
+        frequency, voltage = _frequency_voltage(frequency_Hz, voltage_phasor_V, chem_mode)
+        device = self.device
+        comp = device.electronic_component
+        n_c = device.node_count
+        vt = comp.thermal_voltage_V
+
+        operations: list[RowOperation] = []
+        phi_right = complex(-comp.voltage_polarity * voltage)
+        known: dict[int, complex] = {
+            0: 0.0j,
+            n_c - 1: phi_right,
+            n_c: 0.0j,
+            2 * n_c - 1: -phi_right / vt,
+            2 * n_c: 0.0j,
+            3 * n_c - 1: -phi_right / vt,
+        }
+        operations.append(
+            _operation("contact_drive", [n_c - 1], value=_complex_word(phi_right))
+        )
+        operations.append(
+            _operation(
+                "known_contact_coordinates",
+                sorted(known),
+                values={str(r): _complex_word(val) for r, val in sorted(known.items())},
+            )
+        )
+
+        constraint_rows: dict[str, int] = {}
+        profile_rows: dict[str, tuple[int, ...]] = {}
+        enforced: NDArray[np.bool_] = np.ones(device.state_size, dtype=bool)
+        v_op = self.operating_state.voltage_V
+        g_scale = self.problem.generation_scale
+
+        if chem_mode == "frozen":
+            j_work = lil_matrix(self.jacobian, dtype=np.float64)
+            k_work = lil_matrix(self.storage_jacobian, dtype=np.float64)
+            dc_prob = DC1DProblem(comp, v_op, g_scale)
+            j_dc = dc_prob.jacobian(self.operating_state.u[: 3 * n_c])
+            k_dc = dc_prob.storage_jacobian(self.operating_state.u[: 3 * n_c])
+            j_work[: 3 * n_c, :] = 0.0
+            k_work[: 3 * n_c, :] = 0.0
+            j_work[: 3 * n_c, : 3 * n_c] = j_dc
+            k_work[: 3 * n_c, : 3 * n_c] = k_dc
+            for row_idx in range(3 * n_c, device.state_size):
+                j_work.rows[row_idx] = [row_idx]
+                j_work.data[row_idx] = [1.0]
+                k_work.rows[row_idx] = []
+                k_work.data[row_idx] = []
+                known[row_idx] = 0.0j
+            enforced[3 * n_c :] = False
+            operations.append(
+                _operation("frozen_ion_rows", np.arange(3 * n_c, device.state_size))
+            )
+            j_csc = j_work.tocsc()
+            k_csc = k_work.tocsc()
+        elif frequency == 0.0 and not device.has_open_iodine_loss:
+            c_prob = AssembledConstrainedIodine1DProblem(
+                device=device,
+                voltage_V=v_op,
+                generation_scale=g_scale,
+                inventory_node=self.inventory_node,
+            )
+            j_csc = c_prob.jacobian(self.operating_state.u)
+            k_csc = lil_matrix(self.storage_jacobian.shape, dtype=np.float64).tocsc()
+            slices = device.chem_slices
+            if device.is_unreactive_limit:
+                for sp, sl in slices.items():
+                    if sp != IODIDE_VACANCY:
+                        constraint_rows[sp] = int(sl.start) + self.inventory_node
+            else:
+                constraint_rows["iodine_total"] = (
+                    int(slices[IODIDE].start) + self.inventory_node
+                )
+            if device.has_mobile_vacancy:
+                assert device.vacancy_diffusivity_faces_m2_s is not None
+                vac_sl = slices[IODIDE_VACANCY]
+                if np.all(device.vacancy_diffusivity_faces_m2_s == 0.0):
+                    profile_rows[IODIDE_VACANCY] = tuple(
+                        range(int(vac_sl.start), int(vac_sl.stop))
+                    )
+                else:
+                    constraint_rows[IODIDE_VACANCY] = (
+                        int(vac_sl.start) + self.inventory_node
+                    )
+            if constraint_rows:
+                operations.append(
+                    _operation(
+                        "zero_hz_inventory_rows",
+                        sorted(constraint_rows.values()),
+                        species=constraint_rows,
+                    )
+                )
+            if profile_rows:
+                operations.append(
+                    _operation(
+                        "zero_hz_immobile_profile_rows",
+                        sorted(r for part in profile_rows.values() for r in part),
+                        species={k: list(v) for k, v in profile_rows.items()},
+                    )
+                )
+        else:
+            j_csc = self.jacobian
+            k_csc = self.storage_jacobian
+
+        prescribed_vec: ComplexVector = np.zeros(device.state_size, dtype=np.complex128)
+        for k_idx, k_val in known.items():
+            prescribed_vec[k_idx] = k_val
+        rhs: ComplexVector = np.zeros(device.state_size, dtype=np.complex128)
+        fixed_sorted = sorted(known)
+        rhs[fixed_sorted] = j_csc[fixed_sorted, :] @ prescribed_vec
+        rhs_rate: ComplexVector = np.zeros(device.state_size, dtype=np.complex128)
+
+        return AssembledACSystem(
+            frequency_Hz=frequency,
+            voltage_phasor_V=voltage,
+            ion_mode=chem_mode,
+            jacobian=j_csc,
+            storage_jacobian=k_csc,
+            rhs=rhs,
+            rhs_rate=rhs_rate,
+            fixed_coordinates=known,
+            constraint_rows=constraint_rows,
+            original_rows_enforced=tuple(int(i) for i in np.flatnonzero(enforced)),
+            coordinate_form=self.coordinate_form,
+            coordinate_lift_per_V=self.coordinate_lift_per_V,
+            immobile_constraint_rows=profile_rows,
+            row_operations=tuple(operations),
+            operator_identity=self.identity,
+        )
+
+    def observe(
+        self,
+        fixed_perturbation: ArrayLike,
+        frequency_Hz: float,
+        *,
+        voltage_phasor_V: complex = 1.0,
+        chem_mode: str = "mobile",
+        system: AssembledACSystem | None = None,
+    ) -> dict[str, Any]:
+        """Observe admittance, impedance, Maxwell current spread, and inventories."""
+        frequency, voltage = _frequency_voltage(frequency_Hz, voltage_phasor_V, chem_mode)
+        device = self.device
+        comp = device.electronic_component
+        n_c = device.node_count
+        x_fixed = np.asarray(fixed_perturbation, dtype=np.complex128)
+        if x_fixed.shape != (device.state_size,) or not np.all(np.isfinite(x_fixed)):
+            raise ValueError("iodine AC perturbation must be finite and complete")
+
+        omega = 2.0 * math.pi * frequency
+        dfn, dfp = _iodine_carrier_flux_perturbation_m2_s(
+            self.problem, self.operating_state, x_fixed
+        )
+        df_iodide = _iodine_charged_species_flux_perturbation_m2_s(
+            self.problem, self.operating_state, x_fixed, IODIDE, chem_mode
+        )
+        j_cond_faces: ComplexVector = Q * (dfp - dfn - df_iodide)
+        if device.has_mobile_vacancy:
+            df_vac = _iodine_charged_species_flux_perturbation_m2_s(
+                self.problem, self.operating_state, x_fixed, IODIDE_VACANCY, chem_mode
+            )
+            j_cond_faces = j_cond_faces + Q * df_vac
+
+        cap_faces = comp.poisson.face_capacitance_F_m2
+        j_disp_faces: ComplexVector = 1j * omega * (-cap_faces * np.diff(x_fixed[:n_c]))
+        j_tot_faces = j_cond_faces + j_disp_faces
+
+        dx_faces = np.diff(comp.nodes_m)
+        total_len = float(math.fsum(dx_faces.tolist()))
+        j_mean = complex(
+            math.fsum((dx_faces * j_tot_faces.real).tolist()) / total_len,
+            math.fsum((dx_faces * j_tot_faces.imag).tolist()) / total_len,
+        )
+        j_in = complex(comp.voltage_polarity * j_mean)
+        admittance = j_in / voltage
+        impedance = (
+            (1.0 / admittance) if admittance != 0.0j else complex(math.nan, math.nan)
+        )
+        c_app = float(admittance.imag / omega) if omega > 0.0 else math.nan
+        spread = float(np.max(np.abs(j_tot_faces - j_tot_faces[0]))) / abs(voltage)
+
+        _, _, _, _, tangents_map = device.species_densities_and_tangents(
+            self.operating_state.u, voltage_V=self.operating_state.voltage_V
+        )
+        w_chem = device.chem_geometry.cell_measures_m
+        slices = device.chem_slices
+        sp_inv: dict[str, complex] = {}
+        for sp in device.chem_block_names:
+            if chem_mode == "frozen":
+                sp_inv[sp] = 0.0j
+            else:
+                dc = tangents_map[sp] * x_fixed[slices[sp]]
+                sp_inv[sp] = complex(
+                    math.fsum((w_chem * dc.real).tolist()),
+                    math.fsum((w_chem * dc.imag).tolist()),
+                )
+
+        return {
+            "frequency_Hz": frequency,
+            "omega_rad_s": omega,
+            "voltage_phasor_V": voltage,
+            "chem_mode": chem_mode,
+            "current_density_phasor_A_m2": j_in,
+            "admittance_S_m2": admittance,
+            "impedance_Ohm_m2": impedance,
+            "apparent_capacitance_F_m2": c_app,
+            "maxwell_spread_A_m2_V": spread,
+            "conduction_current_density_A_m2": j_cond_faces,
+            "displacement_current_density_A_m2": j_disp_faces,
+            "total_current_density_A_m2": j_tot_faces,
+            "species_inventory_perturbation_m2": sp_inv,
+            "analysis_identity": self.identity,
+            **_system_record(
+                system, self.identity, frequency, voltage, chem_mode, self.coordinate_form
+            ),
+        }
+
+
+def assembled_iodine_small_signal(
+    device: CompiledIodineDevice1D,
+    state: IodineState1D,
+    *,
+    generation_scale: float = 0.0,
+    inventory_node: int = 0,
+    coordinate_form: str = FIXED_REFERENCE,
+) -> AssembledIodineSmallSignal1D:
+    """Build the unified :class:`AssembledIodineSmallSignal1D` AC operator."""
+    if not isinstance(device, CompiledIodineDevice1D) or not isinstance(
+        state, IodineState1D
+    ):
+        raise ValueError(
+            "a complete compiled iodine device and bound operating state are required"
+        )
+    if state.device_sha256 != device.identity:
+        raise ContractError("iodine_ac_state_device_mismatch")
+    g_scale = float(generation_scale)
+    if not math.isfinite(g_scale) or g_scale < 0.0:
+        raise ContractError("generation_scale_must_be_finite_nonnegative")
+    binding = iodine_system(device, constrained_steady=False)
+    problem = AssembledIodine1DProblem(
+        device=device,
+        voltage_V=state.voltage_V,
+        generation_scale=g_scale,
+        binding=binding,
+    )
+    return AssembledIodineSmallSignal1D(
+        problem=problem,
+        operating_state=state,
+        inventory_node=inventory_node,
+        coordinate_form=coordinate_form,
+    )

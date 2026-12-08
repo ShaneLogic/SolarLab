@@ -29,6 +29,7 @@ from solarlab.equations.iodine_1d import (
     ContactReactionMode,
     IodineBoundaryPortSpec,
     IodineDomainMode,
+    VacancyMode,
 )
 from solarlab.mesh.geometry import (
     PHYSICAL_HALF_ENDPOINT_V2,
@@ -66,6 +67,7 @@ IodineRateParameterization = Literal[
     "smoluchowski_capture_radius",
 ]
 _RATE_MODES: frozenset[str] = frozenset(get_args(IodineRateParameterization))
+_VACANCY_MODES: frozenset[str] = frozenset(get_args(VacancyMode))
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,22 +100,32 @@ class IodineLayerSpec:
     partition_mol: float = 1.0
     iodide_site_limit_m3: float | None = None
     volumetric_mol_escape_s_1: float = 0.0
+    vacancy_mode: VacancyMode | None = None
+    D_vacancy_m2_s: float = 0.0
+    E_a_vacancy_eV: float = 0.0
+    initial_vacancy_m3: float | None = None
+    partition_vacancy: float = 1.0
+    vacancy_site_limit_m3: float | None = None
 
     def __post_init__(self) -> None:
         if not self.layer_id:
             raise ContractError("layer_id_must_be_nonempty")
         if self.rate_mode not in _RATE_MODES:
             raise ContractError("unknown_iodine_rate_parameterization")
+        if self.vacancy_mode is not None and self.vacancy_mode not in _VACANCY_MODES:
+            raise ContractError("unknown_iodine_vacancy_mode")
         for name in (
             "D_minus_m2_s",
             "D_atom_m2_s",
             "D_mol_m2_s",
+            "D_vacancy_m2_s",
             "initial_iodide_m3",
             "initial_atom_m3",
             "initial_mol_m3",
             "E_a_minus_eV",
             "E_a_atom_eV",
             "E_a_mol_eV",
+            "E_a_vacancy_eV",
             "k_a_m3_s",
             "k_b_s_1",
             "k_c_m3_s",
@@ -129,7 +141,13 @@ class IodineLayerSpec:
                 raise ContractError(f"{name}_must_be_finite_nonnegative")
             object.__setattr__(self, name, val)
 
-        for pname in ("K_diss_m3", "partition_minus", "partition_atom", "partition_mol"):
+        for pname in (
+            "K_diss_m3",
+            "partition_minus",
+            "partition_atom",
+            "partition_mol",
+            "partition_vacancy",
+        ):
             pval = float(getattr(self, pname))
             if not math.isfinite(pval) or pval <= 0.0:
                 raise ContractError(f"{pname}_must_be_strictly_positive")
@@ -144,11 +162,26 @@ class IodineLayerSpec:
             raise ContractError("compensating_donor_m3_must_be_finite_nonnegative")
         object.__setattr__(self, "compensating_donor_m3", comp_donor)
 
+        init_vac = (
+            comp_donor
+            if self.initial_vacancy_m3 is None
+            else float(self.initial_vacancy_m3)
+        )
+        if not math.isfinite(init_vac) or init_vac < 0.0:
+            raise ContractError("initial_vacancy_m3_must_be_finite_nonnegative")
+        object.__setattr__(self, "initial_vacancy_m3", init_vac)
+
         if self.iodide_site_limit_m3 is not None:
             slim = float(self.iodide_site_limit_m3)
             if not math.isfinite(slim) or slim <= 0.0 or self.initial_iodide_m3 >= slim:
                 raise ContractError("initial_iodide_must_be_below_positive_site_limit")
             object.__setattr__(self, "iodide_site_limit_m3", slim)
+
+        if self.vacancy_site_limit_m3 is not None:
+            vlim = float(self.vacancy_site_limit_m3)
+            if not math.isfinite(vlim) or vlim <= 0.0 or init_vac >= vlim:
+                raise ContractError("initial_vacancy_must_be_below_positive_site_limit")
+            object.__setattr__(self, "vacancy_site_limit_m3", vlim)
 
     @classmethod
     def from_cgs(
@@ -177,6 +210,12 @@ class IodineLayerSpec:
         partition_mol: float = 1.0,
         iodide_site_limit_cm3: float | None = None,
         volumetric_mol_escape_s_1: float = 0.0,
+        vacancy_mode: VacancyMode | None = None,
+        D_vacancy_cm2_s: float = 0.0,
+        E_a_vacancy_eV: float = 0.0,
+        initial_vacancy_cm3: float | None = None,
+        partition_vacancy: float = 1.0,
+        vacancy_site_limit_cm3: float | None = None,
     ) -> IodineLayerSpec:
         """Construct SI layer specification directly from literature CGS units."""
         return cls(
@@ -211,6 +250,18 @@ class IodineLayerSpec:
                 else iodide_site_limit_cm3 * 1.0e6
             ),
             volumetric_mol_escape_s_1=volumetric_mol_escape_s_1,
+            vacancy_mode=vacancy_mode,
+            D_vacancy_m2_s=D_vacancy_cm2_s * 1.0e-4,
+            E_a_vacancy_eV=E_a_vacancy_eV,
+            initial_vacancy_m3=(
+                None if initial_vacancy_cm3 is None else initial_vacancy_cm3 * 1.0e6
+            ),
+            partition_vacancy=partition_vacancy,
+            vacancy_site_limit_m3=(
+                None
+                if vacancy_site_limit_cm3 is None
+                else vacancy_site_limit_cm3 * 1.0e6
+            ),
         )
 
 
@@ -241,6 +292,7 @@ class IodineChemistryDeclaration:
     initialize_equilibrium_split: bool = False
     enforce_spatial_wegscheider: bool = True
     steric_diffusion_only: bool = True
+    vacancy_mode: VacancyMode | None = None
 
     def __post_init__(self) -> None:
         items = tuple(self.layers)
@@ -249,7 +301,24 @@ class IodineChemistryDeclaration:
         ids = [item.layer_id for item in items]
         if len(set(ids)) != len(ids):
             raise ContractError("duplicate_iodine_layer_id")
+        if self.vacancy_mode is not None and self.vacancy_mode not in _VACANCY_MODES:
+            raise ContractError("unknown_iodine_vacancy_mode")
+        layer_modes = {
+            item.vacancy_mode for item in items if item.vacancy_mode is not None
+        }
+        if len(layer_modes) > 1:
+            raise ContractError("conflicting_layer_vacancy_modes")
+        resolved: VacancyMode
+        if self.vacancy_mode is not None:
+            if layer_modes and next(iter(layer_modes)) != self.vacancy_mode:
+                raise ContractError("conflicting_declaration_and_layer_vacancy_mode")
+            resolved = self.vacancy_mode
+        elif layer_modes:
+            resolved = next(iter(layer_modes))
+        else:
+            resolved = "static"
         object.__setattr__(self, "layers", items)
+        object.__setattr__(self, "vacancy_mode", resolved)
 
 
 def bitton_tessler_2023_table_s1_chemistry(
@@ -270,6 +339,10 @@ def bitton_tessler_2023_table_s1_chemistry(
     left_boundary: IodineBoundaryDeclaration | None = None,
     right_boundary: IodineBoundaryDeclaration | None = None,
     initialize_equilibrium_split: bool = True,
+    vacancy_mode: VacancyMode = "static",
+    perovskite_D_vacancy_cm2_s: float = 0.0,
+    transport_D_vacancy_cm2_s: float = 0.0,
+    transport_partition_vacancy: float = 1.0,
 ) -> IodineChemistryDeclaration:
     """Return Bitton & Tessler (2023) SI Table S1 iodine parameters."""
     unreactive = float(perovskite_ka_cm3_s) == 0.0
@@ -293,6 +366,7 @@ def bitton_tessler_2023_table_s1_chemistry(
         K_diss_cm3=1.0e8,
         n_e_star_cm3=1.0e8,
         volumetric_mol_escape_s_1=perovskite_volumetric_mol_escape_s_1,
+        D_vacancy_cm2_s=perovskite_D_vacancy_cm2_s,
     )
     if domain_mode == "absorber_blocking":
         layers: tuple[IodineLayerSpec, ...] = (pvk,)
@@ -314,6 +388,8 @@ def bitton_tessler_2023_table_s1_chemistry(
             K_diss_cm3=1.0e8,
             n_e_star_cm3=1.0e6,
             volumetric_mol_escape_s_1=hbl_volumetric_mol_escape_s_1,
+            D_vacancy_cm2_s=transport_D_vacancy_cm2_s,
+            partition_vacancy=transport_partition_vacancy,
         )
         ebl = IodineLayerSpec.from_cgs(
             ebl_layer_id,
@@ -332,6 +408,8 @@ def bitton_tessler_2023_table_s1_chemistry(
             K_diss_cm3=1.0e8,
             n_e_star_cm3=1.0e6,
             volumetric_mol_escape_s_1=ebl_volumetric_mol_escape_s_1,
+            D_vacancy_cm2_s=transport_D_vacancy_cm2_s,
+            partition_vacancy=transport_partition_vacancy,
         )
         layers = (hbl, pvk, ebl)
     lb = (
@@ -352,6 +430,7 @@ def bitton_tessler_2023_table_s1_chemistry(
         left_boundary=lb,
         right_boundary=rb,
         initialize_equilibrium_split=initialize_equilibrium_split and not unreactive,
+        vacancy_mode=vacancy_mode,
     )
 
 
@@ -386,6 +465,27 @@ def _default_positive_maps(
         vacuum_floor_m3=1.0,
     )
     return iodide_map, atom_map, mol_map
+
+
+def _default_vacancy_map(
+    m_count: int,
+    initial_vacancy_m3: np.ndarray,
+    vacancy_site_limit_m3: np.ndarray | None,
+) -> SpeciesCoordinateMap:
+    max_vac = max(float(np.max(initial_vacancy_m3)), 1.0e20)
+    if vacancy_site_limit_m3 is not None:
+        eff_init = np.maximum(initial_vacancy_m3, 1.0e6)
+        theta = np.clip(eff_init / vacancy_site_limit_m3, 1.0e-18, 0.999999)
+        logit_ref = np.log(theta) - np.log1p(-theta)
+        return BoundedSpeciesMap(
+            site_limit_m3=vacancy_site_limit_m3,
+            logit_reference=logit_ref,
+            vacuum_floor_m3=1.0,
+        )
+    return SoftplusSpeciesMap(
+        scale_m3=np.full(m_count, max_vac * 0.1),
+        vacuum_floor_m3=1.0,
+    )
 
 
 def compile_iodine_device_1d(
@@ -504,6 +604,7 @@ def compile_iodine_device_1d(
     init_cm: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
     init_c0: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
     init_c2: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    init_cv: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
     k_a: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
     k_b: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
     k_c: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
@@ -518,9 +619,11 @@ def compile_iodine_device_1d(
     d_minus_faces: NDArray[np.float64] = np.zeros(m_faces, dtype=np.float64)
     d_atom_faces: NDArray[np.float64] = np.zeros(m_faces, dtype=np.float64)
     d_mol_faces: NDArray[np.float64] = np.zeros(m_faces, dtype=np.float64)
+    d_vac_faces: NDArray[np.float64] = np.zeros(m_faces, dtype=np.float64)
     part_minus_nodes: NDArray[np.float64] = np.ones(m_count, dtype=np.float64)
     part_atom_nodes: NDArray[np.float64] = np.ones(m_count, dtype=np.float64)
     part_mol_nodes: NDArray[np.float64] = np.ones(m_count, dtype=np.float64)
+    part_vac_nodes: NDArray[np.float64] = np.ones(m_count, dtype=np.float64)
 
     has_steric = any(spec.iodide_site_limit_m3 is not None for spec in chemistry.layers)
     if has_steric and not all(
@@ -531,6 +634,19 @@ def compile_iodine_device_1d(
         )
     site_limit: NDArray[np.float64] | None = (
         np.zeros(m_count, dtype=np.float64) if has_steric else None
+    )
+
+    has_vac_steric = any(
+        spec.vacancy_site_limit_m3 is not None for spec in chemistry.layers
+    )
+    if has_vac_steric and not all(
+        spec.vacancy_site_limit_m3 is not None for spec in chemistry.layers
+    ):
+        raise CapabilityError(
+            "vacancy_site_limit_m3 must be set on all active layers or none"
+        )
+    vac_site_limit: NDArray[np.float64] | None = (
+        np.zeros(m_count, dtype=np.float64) if has_vac_steric else None
     )
 
     d_elec_chem = component.parameters.electron_diffusivity_m2_s[chem_indices]
@@ -554,9 +670,13 @@ def compile_iodine_device_1d(
         d2_T = ion_diffusivity_at_temperature(
             spec.D_mol_m2_s, temp_K, spec.E_a_mol_eV
         )
+        dv_T = ion_diffusivity_at_temperature(
+            spec.D_vacancy_m2_s, temp_K, spec.E_a_vacancy_eV
+        )
         d_minus_faces[c_left:c_right] = dm_T
         d_atom_faces[c_left:c_right] = d0_T
         d_mol_faces[c_left:c_right] = d2_T
+        d_vac_faces[c_left:c_right] = dv_T
 
         if spec.rate_mode == "smoluchowski_capture_radius":
             ka_nodes = (
@@ -579,12 +699,13 @@ def compile_iodine_device_1d(
             kd_nodes = np.full(sub_w.size, spec.k_d_m3_s)
             ke_nodes = np.full(sub_w.size, spec.k_e_m3_s)
 
-        assert spec.compensating_donor_m3 is not None
+        assert spec.compensating_donor_m3 is not None and spec.initial_vacancy_m3 is not None
         w_accum[sl] += sub_w
         comp_donor[sl] += sub_w * spec.compensating_donor_m3
         init_cm[sl] += sub_w * spec.initial_iodide_m3
         init_c0[sl] += sub_w * spec.initial_atom_m3
         init_c2[sl] += sub_w * spec.initial_mol_m3
+        init_cv[sl] += sub_w * spec.initial_vacancy_m3
         k_a[sl] += sub_w * ka_nodes
         k_b[sl] += sub_w * spec.k_b_s_1
         k_c[sl] += sub_w * kc_nodes
@@ -597,6 +718,9 @@ def compile_iodine_device_1d(
         if site_limit is not None:
             assert spec.iodide_site_limit_m3 is not None
             site_limit[sl] += sub_w * spec.iodide_site_limit_m3
+        if vac_site_limit is not None:
+            assert spec.vacancy_site_limit_m3 is not None
+            vac_site_limit[sl] += sub_w * spec.vacancy_site_limit_m3
 
         # Interior nodes take exact layer partition; shared heterointerface node
         # takes geometric mean so total chemical step across both adjacent faces
@@ -604,6 +728,7 @@ def compile_iodine_device_1d(
         part_minus_nodes[c_left + 1 : c_right] = spec.partition_minus
         part_atom_nodes[c_left + 1 : c_right] = spec.partition_atom
         part_mol_nodes[c_left + 1 : c_right] = spec.partition_mol
+        part_vac_nodes[c_left + 1 : c_right] = spec.partition_vacancy
 
     # Endpoint & shared interface partition geometric means
     first_spec = spec_by_id[active_spans[0][0]]
@@ -611,9 +736,11 @@ def compile_iodine_device_1d(
     part_minus_nodes[0] = first_spec.partition_minus
     part_atom_nodes[0] = first_spec.partition_atom
     part_mol_nodes[0] = first_spec.partition_mol
+    part_vac_nodes[0] = first_spec.partition_vacancy
     part_minus_nodes[-1] = last_spec.partition_minus
     part_atom_nodes[-1] = last_spec.partition_atom
     part_mol_nodes[-1] = last_spec.partition_mol
+    part_vac_nodes[-1] = last_spec.partition_vacancy
     for span_i in range(len(active_spans) - 1):
         shared_c = active_spans[span_i][2]
         sp_l = spec_by_id[active_spans[span_i][0]]
@@ -623,6 +750,9 @@ def compile_iodine_device_1d(
         )
         part_atom_nodes[shared_c] = math.sqrt(sp_l.partition_atom * sp_r.partition_atom)
         part_mol_nodes[shared_c] = math.sqrt(sp_l.partition_mol * sp_r.partition_mol)
+        part_vac_nodes[shared_c] = math.sqrt(
+            sp_l.partition_vacancy * sp_r.partition_vacancy
+        )
 
     # Normalize accumulated cell integrals by chem_volumes
     # (note: on physical_half_endpoint_v2 vs half_endpoint_v1 w_accum matches chem_volumes)
@@ -631,6 +761,7 @@ def compile_iodine_device_1d(
     init_cm *= inv_w
     init_c0 *= inv_w
     init_c2 *= inv_w
+    init_cv *= inv_w
     k_a *= inv_w
     k_b *= inv_w
     k_c *= inv_w
@@ -651,6 +782,8 @@ def compile_iodine_device_1d(
             vol_esc[shared_c] = 0.0
     if site_limit is not None:
         site_limit *= inv_w
+    if vac_site_limit is not None:
+        vac_site_limit *= inv_w
 
     # Harmonic smoothing at faces adjacent to layer transitions if needed
     # (each face already lies inside one layer with uniform layer diffusivity;
@@ -658,10 +791,12 @@ def compile_iodine_device_1d(
     d_minus_faces = harmonic_face_diffusivity_m2_s(d_minus_faces, d_minus_faces)
     d_atom_faces = harmonic_face_diffusivity_m2_s(d_atom_faces, d_atom_faces)
     d_mol_faces = harmonic_face_diffusivity_m2_s(d_mol_faces, d_mol_faces)
+    d_vac_faces = harmonic_face_diffusivity_m2_s(d_vac_faces, d_vac_faces)
 
     log_part_minus = np.log(part_minus_nodes[1:] / part_minus_nodes[:-1])
     log_part_atom = np.log(part_atom_nodes[1:] / part_atom_nodes[:-1])
     log_part_mol = np.log(part_mol_nodes[1:] / part_mol_nodes[:-1])
+    log_part_vac = np.log(part_vac_nodes[1:] / part_vac_nodes[:-1])
 
     ni_sq_chem = component.parameters.intrinsic_product_m6[chem_indices]
     n1_override: np.ndarray | None = None
@@ -797,6 +932,14 @@ def compile_iodine_device_1d(
         },
         "scientific_qualification": False,
     }
+    assert chemistry.vacancy_mode is not None
+    vac_mode: VacancyMode = chemistry.vacancy_mode
+    vac_map: SpeciesCoordinateMap | None = (
+        _default_vacancy_map(m_count, init_cv, vac_site_limit)
+        if vac_mode == "mobile"
+        else None
+    )
+
     if left_port.contact_corrosion_velocity_m_s > 0.0:
         manifest["left_boundary"]["corrosion_velocity"] = (
             left_port.contact_corrosion_velocity_m_s
@@ -807,6 +950,12 @@ def compile_iodine_device_1d(
         )
     if np.any(vol_esc > 0.0):
         manifest["volumetric_mol_escape_s_1"] = vol_esc.tolist()
+    if vac_mode == "mobile":
+        assert vac_map is not None
+        manifest["vacancy_mode"] = "mobile"
+        manifest["vacancy_map"] = vac_map.identity
+        manifest["vacancy_diffusivity_faces_m2_s"] = d_vac_faces.tolist()
+        manifest["log_partition_vacancy_faces"] = log_part_vac.tolist()
     manifest_json = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(manifest_json.encode()).hexdigest()
 
@@ -839,4 +988,18 @@ def compile_iodine_device_1d(
         steric_site_limit_m3=None if site_limit is None else frozen_array(site_limit),
         steric_diffusion_only=chemistry.steric_diffusion_only,
         volumetric_mol_escape_s_1=frozen_array(vol_esc),
+        vacancy_mode=vac_mode,
+        initial_vacancy_m3=frozen_array(init_cv) if vac_mode == "mobile" else None,
+        vacancy_map=vac_map,
+        vacancy_diffusivity_faces_m2_s=(
+            d_vac_faces if vac_mode == "mobile" else None
+        ),
+        log_partition_vacancy_faces=(
+            frozen_array(log_part_vac) if vac_mode == "mobile" else None
+        ),
+        vacancy_site_limit_m3=(
+            None
+            if vac_mode != "mobile" or vac_site_limit is None
+            else frozen_array(vac_site_limit)
+        ),
     )

@@ -38,6 +38,7 @@ __all__ = [
     "IodineProbeSpec",
     "measure_dynamic_jv_scan",
     "measure_frozen_chemistry_jv",
+    "run_dynamic_jv_scan_with_end_state",
 ]
 
 IodineProbeMode = Literal["none", "frozen_chemistry_jv", "dynamic_jv_scan", "both"]
@@ -152,7 +153,7 @@ def measure_frozen_chemistry_jv(
     )
 
 
-def _run_dynamic_jv_scan_with_end_state(
+def run_dynamic_jv_scan_with_end_state(
     device: CompiledIodineDevice1D,
     state: IodineState1D,
     voltages_V: ArrayLike,
@@ -294,7 +295,7 @@ def measure_dynamic_jv_scan(
     bdf_options: BDFOptions | None = None,
 ) -> DynamicJVScanProbeResult:
     """Execute non-destructive coupled reverse + forward transient J-V scan."""
-    probe_res, _, _ = _run_dynamic_jv_scan_with_end_state(
+    probe_res, _, _ = run_dynamic_jv_scan_with_end_state(
         device,
         state,
         voltages_V,

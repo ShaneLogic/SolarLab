@@ -41,8 +41,8 @@ from solarlab.experiments.iodine.probes import (
     DynamicJVScanProbeResult,
     FrozenChemistryJVProbeResult,
     IodineProbeSpec,
-    _run_dynamic_jv_scan_with_end_state,
     measure_frozen_chemistry_jv,
+    run_dynamic_jv_scan_with_end_state,
 )
 from solarlab.experiments.iodine.stepping import (
     IodineAgingError,
@@ -620,7 +620,7 @@ def _evaluate_mppt_checkpoint(
             )
 
     if probe.mode in ("dynamic_jv_scan", "both"):
-        dynamic_jv, u_end_scan, scan_ledger = _run_dynamic_jv_scan_with_end_state(
+        dynamic_jv, u_end_scan, scan_ledger = run_dynamic_jv_scan_with_end_state(
             device,
             state,
             probe.voltages_V,
