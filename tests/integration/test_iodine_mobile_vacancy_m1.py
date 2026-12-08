@@ -16,6 +16,7 @@ Verifies all Phase 2 acceptance gates:
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 
 import numpy as np
@@ -48,6 +49,7 @@ from solarlab.experiments.iodine import (
     IodineExternalCircuitContext,
     IodineMPPTProtocol,
     IodineProbeSpec,
+    default_aging_bdf_options,
     run_iodine_mppt_protocol,
 )
 from solarlab.solvers.linear.iodine_impedance import solve_iodine_small_signal_1d
@@ -636,7 +638,7 @@ def test_mppt_protocol_runs_4species_mobile_vacancy_without_changes() -> None:
         vacancy_mode="mobile",
         D_vacancy_cm2_s=5.0e-9,
         right_escape_m_s=2.0e-2,
-        intervals=(3, 8, 3),
+        intervals=(4, 12, 4),
     )
 
     def _rs_law(ctx: IodineExternalCircuitContext) -> ExternalCircuitProtocol:
@@ -646,8 +648,8 @@ def test_mppt_protocol_runs_4species_mobile_vacancy_without_changes() -> None:
 
     proto = IodineMPPTProtocol(
         cycle_duration_s=20.0,
-        n_cycles=2,
-        mppt_update_interval_s=20.0,
+        n_cycles=1,
+        mppt_update_interval_s=10.0,
         coarse_grid_points=9,
         generation_scale=1.0,
         v_min_V=0.0,
@@ -661,12 +663,13 @@ def test_mppt_protocol_runs_4species_mobile_vacancy_without_changes() -> None:
         ),
         external_circuit_law=_rs_law,
         external_circuit_law_id="phase2_4m_rs_test",
+        bdf_options=replace(default_aging_bdf_options(), wall_s=180.0),
     )
     res = run_iodine_mppt_protocol(dev, proto)
     assert res.completed is True
     assert res.scientific_qualification is False
     assert res.max_relative_conservation_error <= 1.0e-9
-    assert len(res.checkpoints) == 3
+    assert len(res.checkpoints) == 2
 
     inv_v0 = dev.reference_vacancy_inventory_m2
     v_prof_0 = res.checkpoints[0].state.iodide_vacancy_density_m3

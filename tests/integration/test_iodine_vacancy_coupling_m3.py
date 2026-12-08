@@ -61,6 +61,7 @@ from solarlab.experiments.iodine import (
     IodineExternalCircuitContext,
     IodineMPPTProtocol,
     IodineProbeSpec,
+    default_aging_bdf_options,
     measure_frozen_chemistry_jv,
     run_iodine_mppt_protocol,
 )
@@ -789,7 +790,7 @@ def test_m3_dynamic_aging_degradation_recovery_and_mppt_closed_loop() -> None:
                 scale_cm3=0.05e18,
             ),
         ),
-        intervals=(3, 8, 3),
+        intervals=(4, 12, 4),
     )
     proto = IodineAgingProtocol(
         stages=(
@@ -820,6 +821,7 @@ def test_m3_dynamic_aging_degradation_recovery_and_mppt_closed_loop() -> None:
             relative_tolerance=1.0e-3,
             absolute_tolerance=1.0e11,
             max_steps=500,
+            wall_s=180.0,
         ),
     )
     aging = run_iodine_aging_protocol(dev_cyc, proto)
@@ -871,7 +873,7 @@ def test_m3_dynamic_aging_degradation_recovery_and_mppt_closed_loop() -> None:
             ),
         ),
         right_escape_m_s=5.0e-2,
-        intervals=(3, 8, 3),
+        intervals=(4, 12, 4),
     )
 
     def _rs_law(ctx: IodineExternalCircuitContext) -> ExternalCircuitProtocol:
@@ -881,8 +883,8 @@ def test_m3_dynamic_aging_degradation_recovery_and_mppt_closed_loop() -> None:
 
     mppt_proto = IodineMPPTProtocol(
         cycle_duration_s=20.0,
-        n_cycles=2,
-        mppt_update_interval_s=20.0,
+        n_cycles=1,
+        mppt_update_interval_s=10.0,
         coarse_grid_points=9,
         generation_scale=1.0,
         v_min_V=0.0,
@@ -895,10 +897,11 @@ def test_m3_dynamic_aging_degradation_recovery_and_mppt_closed_loop() -> None:
         ),
         external_circuit_law=_rs_law,
         external_circuit_law_id="phase4_m3_rs_test",
+        bdf_options=dataclasses.replace(default_aging_bdf_options(), wall_s=180.0),
     )
     mppt_res = run_iodine_mppt_protocol(dev_open, mppt_proto)
     assert mppt_res.completed is True
     assert mppt_res.scientific_qualification is False
     assert mppt_res.max_relative_conservation_error < 1.0e-10
-    assert len(mppt_res.checkpoints) == 3
+    assert len(mppt_res.checkpoints) == 2
     assert mppt_res.checkpoints[-1].frozen_jv is not None

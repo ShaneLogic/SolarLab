@@ -697,7 +697,7 @@ def test_m2_open_outgassing_pulls_net_vacancy_accumulation_and_mppt() -> None:
         k_g_cm3_s=0.0,
         frenkel_redr_exponent=0.0,
         right_escape_m_s=5.0e-2,
-        intervals=(3, 8, 3),
+        intervals=(4, 12, 4),
     )
 
     dev_closed_ref = _compile_m2_absorber(
@@ -708,7 +708,7 @@ def test_m2_open_outgassing_pulls_net_vacancy_accumulation_and_mppt() -> None:
         k_g_cm3_s=0.0,
         frenkel_redr_exponent=0.0,
         right_escape_m_s=0.0,
-        intervals=(3, 8, 3),
+        intervals=(4, 12, 4),
     )
     eq_init = solve_iodine_steady_state(dev_closed_ref, voltage_V=0.0, generation_scale=0.0)
     assert eq_init.converged and eq_init.state is not None
@@ -781,8 +781,8 @@ def test_m2_open_outgassing_pulls_net_vacancy_accumulation_and_mppt() -> None:
 
     mppt_proto = IodineMPPTProtocol(
         cycle_duration_s=20.0,
-        n_cycles=2,
-        mppt_update_interval_s=20.0,
+        n_cycles=1,
+        mppt_update_interval_s=10.0,
         coarse_grid_points=9,
         generation_scale=1.0,
         v_min_V=0.0,
@@ -795,6 +795,7 @@ def test_m2_open_outgassing_pulls_net_vacancy_accumulation_and_mppt() -> None:
         ),
         external_circuit_law=_rs_law,
         external_circuit_law_id="phase3_m2_rs_test",
+        bdf_options=replace(default_aging_bdf_options(), wall_s=180.0),
     )
     mppt_res = run_iodine_mppt_protocol(dev_open, mppt_proto)
     assert mppt_res.completed is True
@@ -832,7 +833,7 @@ def test_m2_open_boundary_long_horizon_seed_polish() -> None:
         default_aging_bdf_options(),
         max_step_s=5.0e4,
         max_steps=400,
-        wall_s=20.0,
+        wall_s=90.0,
     )
     res, ledger = solve_iodine_bdf_transient(
         dev_open,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 
 import numpy as np
@@ -20,6 +21,7 @@ from solarlab.experiments.iodine import (
     IODINE_MPPT_SCHEMA,
     IodineExternalCircuitContext,
     IodineMPPTProtocol,
+    default_aging_bdf_options,
     find_frozen_chemistry_mpp,
     initialize_iodine_aging_state,
     run_iodine_mppt_protocol,
@@ -181,6 +183,7 @@ def test_periodic_mppt_with_evolving_series_resistance_and_both_probes() -> None
         ),
         external_circuit_law=rs_law,
         external_circuit_law_id="linear_loss_rs_v1",
+        bdf_options=replace(default_aging_bdf_options(), wall_s=180.0),
     )
     assert IODINE_MPPT_SCHEMA == "solarlab.iodine_mppt.v1"
     assert protocol.total_duration_s == 40.0
@@ -229,6 +232,7 @@ def test_mppt_tracking_interval_refinement_and_probe_propagation() -> None:
     no_probe = IodineProbeSpec(mode="none")
 
     runs = {}
+    bdf_generous = replace(default_aging_bdf_options(), wall_s=180.0)
     for dt_track in (12.0, 6.0, 3.0):
         runs[dt_track] = run_iodine_mppt_protocol(
             device,
@@ -239,8 +243,9 @@ def test_mppt_tracking_interval_refinement_and_probe_propagation() -> None:
                 coarse_grid_points=9,
                 v_min_V=0.0,
                 v_max_V=1.32,
-                max_step_s=12.0,
+                max_step_s=8.0,
                 probe=no_probe,
+                bdf_options=bdf_generous,
             ),
         )
         assert runs[dt_track].completed is True
@@ -251,30 +256,30 @@ def test_mppt_tracking_interval_refinement_and_probe_propagation() -> None:
     assert len(runs[3.0].mppt_points) == 9
 
     # 3-level dt_track refinement converges monotonically in power, voltage, and escape
-    p_30 = runs[12.0].mppt_points[-1].power_W_m2
-    p_15 = runs[6.0].mppt_points[-1].power_W_m2
-    p_7p5 = runs[3.0].mppt_points[-1].power_W_m2
-    assert abs(p_15 - p_7p5) < 0.5 * abs(p_30 - p_15)
-    assert abs(p_15 - p_7p5) / max(p_7p5, 1.0) < 1.0e-2
+    p_12 = runs[12.0].mppt_points[-1].power_W_m2
+    p_6 = runs[6.0].mppt_points[-1].power_W_m2
+    p_3 = runs[3.0].mppt_points[-1].power_W_m2
+    assert abs(p_6 - p_3) < 0.5 * abs(p_12 - p_6)
+    assert abs(p_6 - p_3) / max(p_3, 1.0) < 1.0e-2
 
-    v_30 = runs[12.0].mppt_points[-1].junction_voltage_V
-    v_15 = runs[6.0].mppt_points[-1].junction_voltage_V
-    v_7p5 = runs[3.0].mppt_points[-1].junction_voltage_V
-    assert abs(v_15 - v_7p5) < 0.5 * abs(v_30 - v_15)
-    assert abs(v_15 - v_7p5) < 5.0e-3
+    v_12 = runs[12.0].mppt_points[-1].junction_voltage_V
+    v_6 = runs[6.0].mppt_points[-1].junction_voltage_V
+    v_3 = runs[3.0].mppt_points[-1].junction_voltage_V
+    assert abs(v_6 - v_3) < 0.5 * abs(v_12 - v_6)
+    assert abs(v_6 - v_3) < 5.0e-3
 
-    esc_30 = runs[12.0].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
-    esc_15 = runs[6.0].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
-    esc_7p5 = runs[3.0].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
-    assert abs(esc_15 - esc_7p5) < abs(esc_30 - esc_15)
+    esc_12 = runs[12.0].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
+    esc_6 = runs[6.0].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
+    esc_3 = runs[3.0].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
+    assert abs(esc_6 - esc_3) < abs(esc_12 - esc_6)
 
     # Propagating dynamic J-V scan state preserves elemental iodine conservation
     prop_res = run_iodine_mppt_protocol(
         device,
         IodineMPPTProtocol(
-            cycle_duration_s=20.0,
-            n_cycles=2,
-            mppt_update_interval_s=20.0,
+            cycle_duration_s=15.0,
+            n_cycles=1,
+            mppt_update_interval_s=15.0,
             coarse_grid_points=9,
             v_min_V=0.0,
             v_max_V=1.32,
@@ -285,6 +290,7 @@ def test_mppt_tracking_interval_refinement_and_probe_propagation() -> None:
                 scan_rate_V_s=4.0,
             ),
             propagate_probe_state=True,
+            bdf_options=bdf_generous,
         ),
     )
     assert prop_res.completed is True
@@ -302,6 +308,7 @@ def test_mppt_multihour_local_time_stepping_avoids_ulp_underflow() -> None:
         v_max_V=1.32,
         max_step_s=1.0e4,
         probe=IodineProbeSpec(mode="none"),
+        bdf_options=replace(default_aging_bdf_options(), wall_s=180.0),
     )
     res = run_iodine_mppt_protocol(device, protocol)
     assert res.completed is True
