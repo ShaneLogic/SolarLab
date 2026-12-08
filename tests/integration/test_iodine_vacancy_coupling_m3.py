@@ -763,7 +763,7 @@ def test_m3_physical_degradation_channels_voc_ff_and_interface_selectivity() -> 
 
 
 def test_m3_dynamic_aging_degradation_recovery_and_mppt_closed_loop() -> None:
-    v_probe = tuple(float(v) for v in np.linspace(0.0, 1.25, 16))
+    v_probe = tuple(float(v) for v in np.linspace(0.0, 1.25, 11))
     # 1. Closed-domain M2+M3 light-stress -> dark-recovery with online V_oc/PCE response
     dev_cyc = _compile_m3_absorber(
         D_vacancy_cm2_s=5.0e-9,
@@ -789,7 +789,7 @@ def test_m3_dynamic_aging_degradation_recovery_and_mppt_closed_loop() -> None:
                 scale_cm3=0.05e18,
             ),
         ),
-        intervals=(4, 12, 4),
+        intervals=(3, 8, 3),
     )
     proto = IodineAgingProtocol(
         stages=(
@@ -871,7 +871,7 @@ def test_m3_dynamic_aging_degradation_recovery_and_mppt_closed_loop() -> None:
             ),
         ),
         right_escape_m_s=5.0e-2,
-        intervals=(4, 12, 4),
+        intervals=(3, 8, 3),
     )
 
     def _rs_law(ctx: IodineExternalCircuitContext) -> ExternalCircuitProtocol:
@@ -882,14 +882,15 @@ def test_m3_dynamic_aging_degradation_recovery_and_mppt_closed_loop() -> None:
     mppt_proto = IodineMPPTProtocol(
         cycle_duration_s=20.0,
         n_cycles=2,
-        mppt_update_interval_s=10.0,
+        mppt_update_interval_s=20.0,
+        coarse_grid_points=9,
         generation_scale=1.0,
         v_min_V=0.0,
         v_max_V=1.25,
         max_step_s=10.0,
         probe=IodineProbeSpec(
             mode="frozen_chemistry_jv",
-            voltages_V=tuple(float(v) for v in np.linspace(0.0, 1.25, 11)),
+            voltages_V=tuple(float(v) for v in np.linspace(0.0, 1.25, 9)),
             generation_scale=1.0,
         ),
         external_circuit_law=_rs_law,

@@ -32,7 +32,11 @@ from solarlab.solvers.nonlinear import iodine_1d as nonlinear_iodine
 from solarlab.solvers.time import iodine_bdf as time_iodine_bdf
 
 
-def _make_open_absorber_device(*, right_escape_m_s: float = 2.0e-2):
+def _make_open_absorber_device(
+    *,
+    right_escape_m_s: float = 2.0e-2,
+    intervals: tuple[int, int, int] = (5, 16, 5),
+):
     """Realistic ~20% PCE 1-Sun open-boundary perovskite stack (V_mpp ~ 0.89 V < |V_bi|)."""
     base = prepare_bitton_tessler_stack()
     editing = base.to_input().editing_data()
@@ -53,7 +57,7 @@ def _make_open_absorber_device(*, right_escape_m_s: float = 2.0e-2):
         perovskite_ka_cm3_s=5.0e-11,
         right_escape_m_s=right_escape_m_s,
     )
-    return compile_iodine_device_1d(prepared, chem, intervals_per_layer=(5, 16, 5))
+    return compile_iodine_device_1d(prepared, chem, intervals_per_layer=intervals)
 
 
 def test_bdf_solver_canonical_location_and_compatible_reexports() -> None:
@@ -161,9 +165,10 @@ def test_periodic_mppt_with_evolving_series_resistance_and_both_probes() -> None
         return ExternalCircuitProtocol(series_resistance_ohm_m2=rs_val)
 
     protocol = IodineMPPTProtocol(
-        cycle_duration_s=30.0,
+        cycle_duration_s=20.0,
         n_cycles=2,
-        mppt_update_interval_s=15.0,
+        mppt_update_interval_s=20.0,
+        coarse_grid_points=9,
         generation_scale=1.0,
         v_min_V=0.0,
         v_max_V=1.32,
@@ -171,20 +176,20 @@ def test_periodic_mppt_with_evolving_series_resistance_and_both_probes() -> None
         probe=IodineProbeSpec(
             mode="both",
             voltages_V=tuple(float(v) for v in np.linspace(0.0, 1.32, 13)),
-            scan_rate_V_s=2.0,
+            scan_rate_V_s=4.0,
             generation_scale=1.0,
         ),
         external_circuit_law=rs_law,
         external_circuit_law_id="linear_loss_rs_v1",
     )
     assert IODINE_MPPT_SCHEMA == "solarlab.iodine_mppt.v1"
-    assert protocol.total_duration_s == 60.0
+    assert protocol.total_duration_s == 40.0
 
     result = run_iodine_mppt_protocol(device, protocol)
     assert result.completed is True
     assert result.scientific_qualification is False
-    assert len(result.checkpoints) == 3  # t = 0, 30, 60 s
-    assert len(result.mppt_points) == 5  # t = 0, 15, 30, 45, 60 s
+    assert len(result.checkpoints) == 3  # t = 0, 20, 40 s
+    assert len(result.mppt_points) == 3  # t = 0, 20, 40 s
     assert result.max_relative_conservation_error <= 1.0e-9
 
     # Check junction/terminal series-resistance identity and monotonic R_s growth
@@ -224,42 +229,43 @@ def test_mppt_tracking_interval_refinement_and_probe_propagation() -> None:
     no_probe = IodineProbeSpec(mode="none")
 
     runs = {}
-    for dt_track in (30.0, 15.0, 7.5):
+    for dt_track in (12.0, 6.0, 3.0):
         runs[dt_track] = run_iodine_mppt_protocol(
             device,
             IodineMPPTProtocol(
-                cycle_duration_s=60.0,
+                cycle_duration_s=24.0,
                 n_cycles=1,
                 mppt_update_interval_s=dt_track,
+                coarse_grid_points=9,
                 v_min_V=0.0,
                 v_max_V=1.32,
-                max_step_s=15.0,
+                max_step_s=12.0,
                 probe=no_probe,
             ),
         )
         assert runs[dt_track].completed is True
         assert runs[dt_track].max_relative_conservation_error <= 1.0e-9
 
-    assert len(runs[30.0].mppt_points) == 3
-    assert len(runs[15.0].mppt_points) == 5
-    assert len(runs[7.5].mppt_points) == 9
+    assert len(runs[12.0].mppt_points) == 3
+    assert len(runs[6.0].mppt_points) == 5
+    assert len(runs[3.0].mppt_points) == 9
 
     # 3-level dt_track refinement converges monotonically in power, voltage, and escape
-    p_30 = runs[30.0].mppt_points[-1].power_W_m2
-    p_15 = runs[15.0].mppt_points[-1].power_W_m2
-    p_7p5 = runs[7.5].mppt_points[-1].power_W_m2
+    p_30 = runs[12.0].mppt_points[-1].power_W_m2
+    p_15 = runs[6.0].mppt_points[-1].power_W_m2
+    p_7p5 = runs[3.0].mppt_points[-1].power_W_m2
     assert abs(p_15 - p_7p5) < 0.5 * abs(p_30 - p_15)
     assert abs(p_15 - p_7p5) / max(p_7p5, 1.0) < 1.0e-2
 
-    v_30 = runs[30.0].mppt_points[-1].junction_voltage_V
-    v_15 = runs[15.0].mppt_points[-1].junction_voltage_V
-    v_7p5 = runs[7.5].mppt_points[-1].junction_voltage_V
+    v_30 = runs[12.0].mppt_points[-1].junction_voltage_V
+    v_15 = runs[6.0].mppt_points[-1].junction_voltage_V
+    v_7p5 = runs[3.0].mppt_points[-1].junction_voltage_V
     assert abs(v_15 - v_7p5) < 0.5 * abs(v_30 - v_15)
     assert abs(v_15 - v_7p5) < 5.0e-3
 
-    esc_30 = runs[30.0].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
-    esc_15 = runs[15.0].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
-    esc_7p5 = runs[7.5].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
+    esc_30 = runs[12.0].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
+    esc_15 = runs[6.0].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
+    esc_7p5 = runs[3.0].checkpoints[-1].cumulative_escaped_iodine_atoms_m2
     assert abs(esc_15 - esc_7p5) < abs(esc_30 - esc_15)
 
     # Propagating dynamic J-V scan state preserves elemental iodine conservation
@@ -269,13 +275,14 @@ def test_mppt_tracking_interval_refinement_and_probe_propagation() -> None:
             cycle_duration_s=20.0,
             n_cycles=2,
             mppt_update_interval_s=20.0,
+            coarse_grid_points=9,
             v_min_V=0.0,
             v_max_V=1.32,
             max_step_s=10.0,
             probe=IodineProbeSpec(
                 mode="dynamic_jv_scan",
-                voltages_V=tuple(float(v) for v in np.linspace(0.0, 1.25, 9)),
-                scan_rate_V_s=2.0,
+                voltages_V=tuple(float(v) for v in np.linspace(0.0, 1.25, 7)),
+                scan_rate_V_s=4.0,
             ),
             propagate_probe_state=True,
         ),

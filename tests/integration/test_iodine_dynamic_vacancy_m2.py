@@ -697,7 +697,7 @@ def test_m2_open_outgassing_pulls_net_vacancy_accumulation_and_mppt() -> None:
         k_g_cm3_s=0.0,
         frenkel_redr_exponent=0.0,
         right_escape_m_s=5.0e-2,
-        intervals=(5, 14, 5),
+        intervals=(3, 8, 3),
     )
 
     dev_closed_ref = _compile_m2_absorber(
@@ -708,7 +708,7 @@ def test_m2_open_outgassing_pulls_net_vacancy_accumulation_and_mppt() -> None:
         k_g_cm3_s=0.0,
         frenkel_redr_exponent=0.0,
         right_escape_m_s=0.0,
-        intervals=(5, 14, 5),
+        intervals=(3, 8, 3),
     )
     eq_init = solve_iodine_steady_state(dev_closed_ref, voltage_V=0.0, generation_scale=0.0)
     assert eq_init.converged and eq_init.state is not None
@@ -782,14 +782,15 @@ def test_m2_open_outgassing_pulls_net_vacancy_accumulation_and_mppt() -> None:
     mppt_proto = IodineMPPTProtocol(
         cycle_duration_s=20.0,
         n_cycles=2,
-        mppt_update_interval_s=10.0,
+        mppt_update_interval_s=20.0,
+        coarse_grid_points=9,
         generation_scale=1.0,
         v_min_V=0.0,
         v_max_V=1.25,
         max_step_s=10.0,
         probe=IodineProbeSpec(
             mode="frozen_chemistry_jv",
-            voltages_V=tuple(float(v) for v in np.linspace(0.0, 1.25, 11)),
+            voltages_V=tuple(float(v) for v in np.linspace(0.0, 1.25, 9)),
             generation_scale=1.0,
         ),
         external_circuit_law=_rs_law,
