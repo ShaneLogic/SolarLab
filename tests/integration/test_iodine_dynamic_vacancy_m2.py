@@ -21,6 +21,7 @@ Verifies all Phase 3 acceptance gates:
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 
 import numpy as np
@@ -55,6 +56,8 @@ from solarlab.experiments.iodine import (
     IodineExternalCircuitContext,
     IodineMPPTProtocol,
     IodineProbeSpec,
+    default_aging_bdf_options,
+    initialize_iodine_aging_state,
     run_iodine_mppt_protocol,
 )
 from solarlab.experiments.iodine_aging import (
@@ -800,3 +803,55 @@ def test_m2_open_outgassing_pulls_net_vacancy_accumulation_and_mppt() -> None:
     mv_mppt_end = mppt_res.checkpoints[-1].state.total_vacancy_inventory_m2
     assert mv_mppt_0 is not None and mv_mppt_end is not None
     assert mv_mppt_end > mv_mppt_0
+
+
+def test_m2_open_boundary_long_horizon_seed_polish() -> None:
+    """Open-boundary M2 long-horizon steps (dt >> 1 s) must enter seed polish without stalling."""
+    dev_open = _compile_m2_absorber(
+        D_vacancy_cm2_s=2.0e-9,
+        k_f_s_1=2.0e-10,
+        k_minus_f_cm3_s=2.0e-10 * 1.0e22 / (1.0e18**2),
+        N_lat_cm3=1.0e22,
+        k_g_cm3_s=1.0e-26,
+        right_escape_m_s=1.0e-5,
+        intervals=(5, 16, 5),
+    )
+    dev_closed = _compile_m2_absorber(
+        D_vacancy_cm2_s=2.0e-9,
+        k_f_s_1=2.0e-10,
+        k_minus_f_cm3_s=2.0e-10 * 1.0e22 / (1.0e18**2),
+        N_lat_cm3=1.0e22,
+        k_g_cm3_s=1.0e-26,
+        right_escape_m_s=0.0,
+        intervals=(5, 16, 5),
+    )
+    u0, _ = initialize_iodine_aging_state(dev_closed)
+    st0 = dev_open.state(u0, voltage_V=0.0)
+    bdf_opts = replace(
+        default_aging_bdf_options(),
+        max_step_s=5.0e4,
+        max_steps=400,
+        wall_s=20.0,
+    )
+    res, ledger = solve_iodine_bdf_transient(
+        dev_open,
+        u0,
+        (0.0, 1.8e5),
+        voltage_fn=lambda _t: 0.85,
+        generation_fn=lambda _t: 1.0,
+        options=bdf_opts,
+    )
+    assert res.completed, f"M2 open-boundary 50 h hold failed: {res.termination}"
+    assert len(res.accepted_steps) < 250
+    assert len(res.rejected_steps) < 20
+    stoich_scale = max(
+        dev_open.reference_iodine_inventory_m2,
+        dev_open.reference_vacancy_inventory_m2,
+        1.0,
+    )
+    q0 = float(st0.net_stoichiometry_m2 or 0.0)
+    cum_esc = sum(a.step_escaped_iodine_atoms_m2 for a in ledger)
+    st_end = dev_open.state(res.accepted_coordinates[-1], voltage_V=0.85)
+    assert st_end.net_stoichiometry_m2 is not None
+    assert abs((st_end.net_stoichiometry_m2 + cum_esc) - q0) / stoich_scale < 1.0e-10
+    assert cum_esc > 0.0

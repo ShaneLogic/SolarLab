@@ -252,6 +252,9 @@ def iodine_bdf_seed(step: BDFStep) -> Vector:
         )
 
     bdf_norm = iodine_convergence_norm(dev, constrained_steady=False)
+    row_norm = iodine_convergence_norm(
+        dev, constrained_steady=False, include_net_stoich_sum=False
+    )
     base_settings = iodine_bdf_newton_settings(step)
     f_try = step.residual(u_cur)
     scaled_try = base_settings.scaling.scaled(f_try)
@@ -282,7 +285,9 @@ def iodine_bdf_seed(step: BDFStep) -> Vector:
 
     # Full-Jacobian elemental conservation polish when long BDF steps accumulate
     # open outgassing / contact oxidation below the per-row monomer ULP flux cap.
-    if dev.has_open_iodine_loss and step.dt_s >= 1.0 and bdf_norm(scaled_try) <= 1.2:
+    # Evaluate base row norm (excluding the 2000x net-stoichiometry amplifier) so
+    # M2 dynamic-vacancy open-loss steps still enter the polish instead of stalling.
+    if dev.has_open_iodine_loss and step.dt_s >= 1.0 and row_norm(scaled_try) <= 1.2:
         slices = dev.chem_slices
         inv_ref = max(
             dev.reference_iodine_inventory_m2,

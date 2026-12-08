@@ -86,6 +86,7 @@ def iodine_convergence_norm(
     *,
     constrained_steady: bool = False,
     inventory_node: int = 0,
+    include_net_stoich_sum: bool = True,
 ) -> Callable[[NDArray[np.float64]], float]:
     """L1-integrated balance norm matching POISSON_CONTACT_BALANCE_V1."""
     comp = device.electronic_component
@@ -117,7 +118,8 @@ def iodine_convergence_norm(
                 pointwise[vac_sl.start + inventory_node] = True
 
     check_net_stoich_sum = (
-        not constrained_steady
+        include_net_stoich_sum
+        and not constrained_steady
         and device.has_dynamic_vacancy_generation
         and (
             device.volumetric_mol_escape_s_1 is None
