@@ -283,11 +283,15 @@ def iodine_bdf_seed(step: BDFStep) -> Vector:
         f_try = step.residual(u_cur)
         scaled_try = base_settings.scaling.scaled(f_try)
 
-    # Full-Jacobian elemental conservation polish when long BDF steps accumulate
+    # Full-Jacobian elemental conservation polish when BDF steps accumulate
     # open outgassing / contact oxidation below the per-row monomer ULP flux cap.
     # Evaluate base row norm (excluding the 2000x net-stoichiometry amplifier) so
     # M2 dynamic-vacancy open-loss steps still enter the polish instead of stalling.
-    if dev.has_open_iodine_loss and step.dt_s >= 1.0 and row_norm(scaled_try) <= 1.2:
+    if (
+        dev.has_open_iodine_loss
+        and row_norm(scaled_try) <= 1.2
+        and (step.dt_s >= 1.0 or bdf_norm(scaled_try) > 1.0)
+    ):
         slices = dev.chem_slices
         inv_ref = max(
             dev.reference_iodine_inventory_m2,
@@ -306,7 +310,7 @@ def iodine_bdf_seed(step: BDFStep) -> Vector:
             return abs(math.fsum(tot.tolist()))
 
         tot_imb = _net_imbalance(f_try)
-        if tot_imb * step.dt_s > 5.0e-11 * inv_ref:
+        if tot_imb * step.dt_s > 5.0e-11 * inv_ref or bdf_norm(scaled_try) > 1.0:
             for _ in range(2):
                 try:
                     du_p = factorize(step.jacobian(u_cur).tocsc()).solve(-f_try)
@@ -327,7 +331,8 @@ def iodine_bdf_seed(step: BDFStep) -> Vector:
                 u_cur = u_next
                 f_try = f_next
                 tot_imb = _net_imbalance(f_try)
-                if tot_imb * step.dt_s <= 1.0e-11 * inv_ref:
+                scaled_try = base_settings.scaling.scaled(f_try)
+                if tot_imb * step.dt_s <= 1.0e-11 * inv_ref and bdf_norm(scaled_try) <= 0.8:
                     break
             scaled_try = base_settings.scaling.scaled(f_try)
     scaled_norm = bdf_norm(scaled_try)
