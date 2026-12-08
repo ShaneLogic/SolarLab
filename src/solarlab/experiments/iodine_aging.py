@@ -9,30 +9,39 @@ recording. Every result explicitly carries ``scientific_qualification = False``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import hashlib
 import json
 import math
 from pathlib import Path
 import time
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
-from numpy.typing import ArrayLike, NDArray
+from numpy.typing import NDArray
 
 from solarlab.contracts import ContractError, Vector, frozen_array
-from solarlab.equations.assembly.iodine_1d import AssembledIodine1DProblem, iodine_system
 from solarlab.equations.iodine_1d import CompiledIodineDevice1D, IodineState1D
-from solarlab.experiments.jv.steady import SteadyJVMetrics, steady_jv_metrics
+from solarlab.experiments.iodine.probes import (
+    DynamicJVScanProbeResult,
+    FrozenChemistryJVProbeResult,
+    IodineProbeMode,
+    IodineProbeSpec,
+    measure_dynamic_jv_scan,
+    measure_frozen_chemistry_jv,
+)
+from solarlab.experiments.iodine.stepping import (
+    IodineAgingError,
+    IodineConservationTracker,
+    advance_iodine_interval,
+    default_aging_bdf_options as _default_aging_bdf_options,
+    initialize_iodine_aging_state,
+)
+from solarlab.experiments.jv.steady import SteadyJVMetrics
 from solarlab.io.artifacts import array_artifact, bytes_artifact
 from solarlab.io.run_store import RunStore
-from solarlab.solvers.nonlinear.iodine_1d import (
-    IodineStepAccounting,
-    solve_frozen_chemistry_electronic_1d,
-    solve_iodine_bdf_transient,
-    solve_iodine_steady_state,
-)
 from solarlab.solvers.time.bdf import BDFOptions
+from solarlab.solvers.time.iodine_bdf import IodineStepAccounting
 
 __all__ = [
     "DynamicJVScanProbeResult",
@@ -54,26 +63,6 @@ __all__ = [
 ]
 
 IODINE_AGING_SCHEMA = "solarlab.iodine_aging.v1"
-IodineProbeMode = Literal["none", "frozen_chemistry_jv", "dynamic_jv_scan", "both"]
-
-
-class IodineAgingError(RuntimeError):
-    """Raised when an aging trajectory stage or probe fails physical/solver gates."""
-
-
-def _default_aging_bdf_options() -> BDFOptions:
-    return BDFOptions(
-        initial_step_s=1.0e-6,
-        min_step_s=1.0e-14,
-        max_step_s=200.0,
-        relative_tolerance=1.0e-3,
-        absolute_tolerance=1.0e11,
-        max_steps=800,
-    )
-
-
-def _default_probe_voltages() -> tuple[float, ...]:
-    return tuple(float(v) for v in np.linspace(0.0, 1.25, 26))
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,40 +91,6 @@ class StressRecoveryStage:
             raise ContractError("generation_scale_must_be_finite_nonnegative")
         object.__setattr__(self, "voltage_V", v)
         object.__setattr__(self, "generation_scale", g)
-
-
-@dataclass(frozen=True, slots=True)
-class IodineProbeSpec:
-    """Non-destructive J-V characterization specification at aging checkpoints."""
-
-    mode: IodineProbeMode = "frozen_chemistry_jv"
-    voltages_V: tuple[float, ...] = field(default_factory=_default_probe_voltages)
-    scan_rate_V_s: float = 1.0
-    generation_scale: float = 1.0
-    incident_power_W_m2: float = 1000.0
-
-    def __post_init__(self) -> None:
-        if self.mode not in ("none", "frozen_chemistry_jv", "dynamic_jv_scan", "both"):
-            raise ContractError("invalid_iodine_probe_mode")
-        v_tuple = tuple(float(v) for v in self.voltages_V)
-        if self.mode != "none":
-            if len(v_tuple) < 2 or not all(math.isfinite(v) for v in v_tuple):
-                raise ContractError("probe_voltages_V_requires_at_least_two_finite_points")
-            if len(set(v_tuple)) != len(v_tuple):
-                raise ContractError("probe_voltages_V_must_be_distinct")
-        rate = float(self.scan_rate_V_s)
-        g = float(self.generation_scale)
-        p_in = float(self.incident_power_W_m2)
-        if not math.isfinite(rate) or rate <= 0.0:
-            raise ContractError("scan_rate_V_s_must_be_finite_positive")
-        if not math.isfinite(g) or g < 0.0:
-            raise ContractError("probe_generation_scale_must_be_finite_nonnegative")
-        if not math.isfinite(p_in) or p_in <= 0.0:
-            raise ContractError("incident_power_W_m2_must_be_finite_positive")
-        object.__setattr__(self, "voltages_V", tuple(sorted(v_tuple)))
-        object.__setattr__(self, "scan_rate_V_s", rate)
-        object.__setattr__(self, "generation_scale", g)
-        object.__setattr__(self, "incident_power_W_m2", p_in)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,28 +146,6 @@ class IodineAgingProtocol:
 
 
 @dataclass(frozen=True, slots=True)
-class FrozenChemistryJVProbeResult:
-    """Stationary electronic J-V curve with frozen spatial iodine profiles."""
-
-    voltages_V: Vector
-    output_current_A_m2: Vector
-    metrics: SteadyJVMetrics
-
-
-@dataclass(frozen=True, slots=True)
-class DynamicJVScanProbeResult:
-    """Transient reverse (V_max -> V_min) and forward (V_min -> V_max) J-V scan."""
-
-    voltages_V: Vector
-    scan_rate_V_s: float
-    reverse_output_current_A_m2: Vector
-    forward_output_current_A_m2: Vector
-    reverse_metrics: SteadyJVMetrics
-    forward_metrics: SteadyJVMetrics
-    hysteresis_index: float | None
-
-
-@dataclass(frozen=True, slots=True)
 class IodineCheckpointSnapshot:
     """Recorded physical state, conservation accounting, and probes at ``time_s``."""
 
@@ -240,183 +173,6 @@ class IodineAgingResult:
     completed: bool
     wall_s: float
     scientific_qualification: bool = False
-
-
-def measure_frozen_chemistry_jv(
-    device: CompiledIodineDevice1D,
-    state: IodineState1D,
-    voltages_V: ArrayLike,
-    *,
-    generation_scale: float = 1.0,
-    incident_power_W_m2: float = 1000.0,
-) -> FrozenChemistryJVProbeResult:
-    """Sweep stationary electronic J-V at exact 0-ULP frozen chemical species."""
-    if state.device_sha256 != device.identity:
-        raise ContractError("state_device_mismatch")
-    v_grid = np.sort(np.asarray(voltages_V, dtype=np.float64))
-    if v_grid.ndim != 1 or v_grid.size < 2 or np.unique(v_grid).size != v_grid.size:
-        raise ContractError("voltages_V_must_be_1d_distinct_sorted_array")
-
-    binding = iodine_system(device, constrained_steady=False)
-    n_elec = 3 * device.node_count
-    chem_ref = state.u[n_elec:].copy()
-    polarity = float(device.electronic_component.voltage_polarity)
-
-    u_cur = state.u
-    prev_v = state.electronic_state.voltage_V
-    j_out = np.empty(v_grid.size, dtype=np.float64)
-    for idx, v_val in enumerate(v_grid):
-        u_cur, j_mean = solve_frozen_chemistry_electronic_1d(
-            device,
-            u_cur,
-            voltage_V=float(v_val),
-            generation_scale=generation_scale,
-            prev_voltage_V=prev_v,
-            binding=binding,
-        )
-        if not np.array_equal(u_cur[n_elec:], chem_ref):
-            raise IodineAgingError("frozen-chemistry J-V mutated chemical coordinates")
-        j_out[idx] = -polarity * j_mean
-        prev_v = float(v_val)
-
-    metrics = steady_jv_metrics(
-        v_grid, j_out, incident_power_W_m2=incident_power_W_m2
-    )
-    return FrozenChemistryJVProbeResult(
-        voltages_V=frozen_array(v_grid),
-        output_current_A_m2=frozen_array(j_out),
-        metrics=metrics,
-    )
-
-
-def measure_dynamic_jv_scan(
-    device: CompiledIodineDevice1D,
-    state: IodineState1D,
-    voltages_V: ArrayLike,
-    *,
-    scan_rate_V_s: float = 1.0,
-    generation_scale: float = 1.0,
-    incident_power_W_m2: float = 1000.0,
-    bdf_options: BDFOptions | None = None,
-) -> DynamicJVScanProbeResult:
-    """Execute non-destructive coupled reverse + forward transient J-V scan."""
-    if state.device_sha256 != device.identity:
-        raise ContractError("state_device_mismatch")
-    v_sorted = np.sort(np.asarray(voltages_V, dtype=np.float64))
-    if v_sorted.ndim != 1 or v_sorted.size < 2:
-        raise ContractError("voltages_V_requires_at_least_two_points")
-    rate = float(scan_rate_V_s)
-    v_min = float(v_sorted[0])
-    v_max = float(v_sorted[-1])
-    span_v = v_max - v_min
-    leg_dur_s = span_v / rate
-    min_dv_s = float(np.min(np.diff(v_sorted))) / rate
-
-    binding = iodine_system(device, constrained_steady=False)
-    # Pre-position electronics cleanly at v_max without altering chemical inventory
-    u_start_rev, _ = solve_frozen_chemistry_electronic_1d(
-        device,
-        state.u,
-        voltage_V=v_max,
-        generation_scale=generation_scale,
-        prev_voltage_V=state.electronic_state.voltage_V,
-        binding=binding,
-    )
-
-    base_opts = _default_aging_bdf_options() if bdf_options is None else bdf_options
-    scan_opts = replace(
-        base_opts,
-        initial_step_s=min(base_opts.initial_step_s, max(leg_dur_s * 1.0e-3, 1.0e-9)),
-        max_step_s=min(
-            base_opts.max_step_s, min_dv_s, max(leg_dur_s / 40.0, 1.0e-6)
-        ),
-    )
-
-    rev_bdf, rev_ledger = solve_iodine_bdf_transient(
-        device,
-        u_start_rev,
-        (0.0, leg_dur_s),
-        voltage_fn=lambda t: v_max - rate * t,
-        generation_fn=lambda _t: generation_scale,
-        options=scan_opts,
-    )
-    if not rev_bdf.completed or not rev_ledger:
-        raise IodineAgingError(
-            f"Dynamic reverse J-V scan failed: {rev_bdf.termination}"
-        )
-
-    u_turn = rev_bdf.accepted_coordinates[-1]
-    fwd_bdf, fwd_ledger = solve_iodine_bdf_transient(
-        device,
-        u_turn,
-        (0.0, leg_dur_s),
-        voltage_fn=lambda t: v_min + rate * t,
-        generation_fn=lambda _t: generation_scale,
-        options=scan_opts,
-    )
-    if not fwd_bdf.completed or not fwd_ledger:
-        raise IodineAgingError(
-            f"Dynamic forward J-V scan failed: {fwd_bdf.termination}"
-        )
-
-    pol = device.electronic_component.voltage_polarity
-    # Reverse leg trajectory ordered in ascending voltage (end of leg = v_min -> start = v_max)
-    prob_vmax = AssembledIodine1DProblem(
-        device=device,
-        voltage_V=v_max,
-        generation_scale=generation_scale,
-        binding=binding,
-    )
-    j0_rev = float(-pol * prob_vmax.steady_current_density_A_m2(rev_bdf.initial_u))
-    t_rev_traj = np.array([0.0] + [s.end_s for s in rev_ledger], dtype=np.float64)
-    v_rev_desc = v_max - rate * t_rev_traj
-    j_rev_desc = np.array(
-        [j0_rev] + [float(-pol * s.terminal_current_A_m2) for s in rev_ledger],
-        dtype=np.float64,
-    )
-    rev_j_asc = np.interp(v_sorted, v_rev_desc[::-1], j_rev_desc[::-1])
-
-    prob_vmin = AssembledIodine1DProblem(
-        device=device,
-        voltage_V=v_min,
-        generation_scale=generation_scale,
-        binding=binding,
-    )
-    j0_fwd = float(-pol * prob_vmin.steady_current_density_A_m2(fwd_bdf.initial_u))
-    t_fwd_traj = np.array([0.0] + [s.end_s for s in fwd_ledger], dtype=np.float64)
-    v_fwd_asc = v_min + rate * t_fwd_traj
-    j_fwd_asc = np.array(
-        [j0_fwd] + [float(-pol * s.terminal_current_A_m2) for s in fwd_ledger],
-        dtype=np.float64,
-    )
-    fwd_j_asc = np.interp(v_sorted, v_fwd_asc, j_fwd_asc)
-
-    rev_metrics = steady_jv_metrics(
-        v_sorted, rev_j_asc, incident_power_W_m2=incident_power_W_m2
-    )
-    fwd_metrics = steady_jv_metrics(
-        v_sorted, fwd_j_asc, incident_power_W_m2=incident_power_W_m2
-    )
-    hi: float | None = None
-    if (
-        rev_metrics.maximum_power_W_m2 is not None
-        and fwd_metrics.maximum_power_W_m2 is not None
-        and rev_metrics.maximum_power_W_m2 > 0.0
-    ):
-        hi = float(
-            (rev_metrics.maximum_power_W_m2 - fwd_metrics.maximum_power_W_m2)
-            / rev_metrics.maximum_power_W_m2
-        )
-
-    return DynamicJVScanProbeResult(
-        voltages_V=frozen_array(v_sorted),
-        scan_rate_V_s=rate,
-        reverse_output_current_A_m2=frozen_array(rev_j_asc),
-        forward_output_current_A_m2=frozen_array(fwd_j_asc),
-        reverse_metrics=rev_metrics,
-        forward_metrics=fwd_metrics,
-        hysteresis_index=hi,
-    )
 
 
 def _evaluate_checkpoint_probes(
@@ -456,28 +212,9 @@ def run_iodine_aging_protocol(
 ) -> IodineAgingResult:
     """Execute a multi-stage stress/recovery protocol with conservation auditing."""
     t_wall_start = time.monotonic()
-    if initial_u is None:
-        if not device.has_open_iodine_loss:
-            eq = solve_iodine_steady_state(device, voltage_V=0.0, generation_scale=0.0)
-            if not eq.converged or eq.state is None:
-                raise IodineAgingError(
-                    f"Initial dark equilibrium failed: {eq.termination}"
-                )
-            u_curr = eq.state.u
-            v_curr = 0.0
-        else:
-            u_base = device.initial_coordinates(voltage_V=0.0)
-            u_curr, _ = solve_frozen_chemistry_electronic_1d(
-                device, u_base, voltage_V=0.0, generation_scale=0.0, prev_voltage_V=0.0
-            )
-            v_curr = 0.0
-    else:
-        u_curr = frozen_array(initial_u)
-        v_curr = 0.0
-
-    state_0 = device.state(u_curr, voltage_V=v_curr)
+    u_curr, state_0 = initialize_iodine_aging_state(device, initial_u=initial_u)
     inv_0 = state_0.total_iodine_inventory_m2
-    inv_scale = max(inv_0, 1.0)
+    tracker = IodineConservationTracker(reference_iodine_inventory_m2=inv_0)
 
     # Collect stage-end times + user checkpoint times
     stage_bounds: list[tuple[float, float, StressRecoveryStage]] = []
@@ -491,10 +228,6 @@ def run_iodine_aging_protocol(
     )
 
     checkpoints: list[IodineCheckpointSnapshot] = []
-    all_steps: list[IodineStepAccounting] = []
-    cum_escaped = 0.0
-    cum_immob = 0.0
-    max_rel_err = 0.0
 
     if 0.0 in all_ckpts:
         f_jv0, d_jv0 = _evaluate_checkpoint_probes(
@@ -524,12 +257,6 @@ def run_iodine_aging_protocol(
 
         sub_a = t_start
         for sub_b in sub_targets:
-            dt_span = sub_b - sub_a
-            stg_opts = replace(
-                protocol.bdf_options,
-                initial_step_s=min(protocol.bdf_options.initial_step_s, dt_span * 0.5),
-                max_step_s=min(protocol.bdf_options.max_step_s, stg.max_step_s, dt_span),
-            )
             v_const = float(stg.voltage_V)
             g_const = float(stg.generation_scale)
 
@@ -539,34 +266,18 @@ def run_iodine_aging_protocol(
             def _stg_g(_t: float, _g: float = g_const) -> float:
                 return _g
 
-            bdf_res, sub_ledger = solve_iodine_bdf_transient(
+            u_curr, st_ckpt, cons_res, _ = advance_iodine_interval(
                 device,
                 u_curr,
-                (sub_a, sub_b),
+                start_s=sub_a,
+                end_s=sub_b,
                 voltage_fn=_stg_v,
                 generation_fn=_stg_g,
-                options=stg_opts,
+                bdf_options=protocol.bdf_options,
+                max_step_s=stg.max_step_s,
+                stage_name=stg.name,
+                tracker=tracker,
             )
-            if not bdf_res.completed:
-                raise IodineAgingError(
-                    f"Aging stage {stg.name!r} failed on [{sub_a:.3g}, {sub_b:.3g}] s: "
-                    f"{bdf_res.termination}"
-                )
-            for acc in sub_ledger:
-                cum_escaped += acc.step_escaped_iodine_atoms_m2
-                cum_immob += acc.step_immobilized_iodine_atoms_m2
-                tot_res = (acc.in_device_iodine_m2 + cum_escaped + cum_immob) - inv_0
-                max_rel_err = max(
-                    max_rel_err,
-                    abs(tot_res) / inv_scale,
-                    abs(acc.step_conservation_residual_m2) / inv_scale,
-                )
-                all_steps.append(acc)
-
-            u_curr = bdf_res.accepted_coordinates[-1]
-            st_ckpt = device.state(u_curr, voltage_V=stg.voltage_V)
-            cons_res = (st_ckpt.total_iodine_inventory_m2 + cum_escaped + cum_immob) - inv_0
-            max_rel_err = max(max_rel_err, abs(cons_res) / inv_scale)
 
             f_jv, d_jv = _evaluate_checkpoint_probes(
                 device, st_ckpt, protocol.probe, protocol.bdf_options
@@ -577,8 +288,12 @@ def run_iodine_aging_protocol(
                     stage_name=stg.name,
                     state=st_ckpt,
                     in_device_iodine_m2=st_ckpt.total_iodine_inventory_m2,
-                    cumulative_escaped_iodine_atoms_m2=cum_escaped,
-                    cumulative_immobilized_iodine_atoms_m2=cum_immob,
+                    cumulative_escaped_iodine_atoms_m2=(
+                        tracker.cumulative_escaped_iodine_atoms_m2
+                    ),
+                    cumulative_immobilized_iodine_atoms_m2=(
+                        tracker.cumulative_immobilized_iodine_atoms_m2
+                    ),
                     conservation_residual_m2=cons_res,
                     frozen_jv=f_jv,
                     dynamic_jv=d_jv,
@@ -591,8 +306,8 @@ def run_iodine_aging_protocol(
         device_sha256=device.identity,
         reference_iodine_inventory_m2=inv_0,
         checkpoints=tuple(checkpoints),
-        step_ledger=tuple(all_steps),
-        max_relative_conservation_error=max_rel_err,
+        step_ledger=tuple(tracker.step_ledger),
+        max_relative_conservation_error=tracker.max_relative_conservation_error,
         completed=True,
         wall_s=time.monotonic() - t_wall_start,
         scientific_qualification=False,
