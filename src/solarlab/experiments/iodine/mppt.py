@@ -37,6 +37,10 @@ from solarlab.experiments.external_circuit import (
     apply_external_circuit,
     apply_external_circuit_steady,
 )
+from solarlab.experiments.iodine.diagnostics import (
+    IodineCarrierTransportDiagnostics,
+    diagnose_iodine_carrier_transport,
+)
 from solarlab.experiments.iodine.probes import (
     DynamicJVScanProbeResult,
     FrozenChemistryJVProbeResult,
@@ -125,6 +129,7 @@ class IodineMPPTCheckpoint:
     dynamic_jv: DynamicJVScanProbeResult | None = None
     external_frozen_jv: ExternalCircuitSteadyResult | None = None
     external_dynamic_jv: ExternalCircuitJVResult | None = None
+    diagnostics: IodineCarrierTransportDiagnostics | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +155,7 @@ class IodineMPPTProtocol:
     external_circuit_law: ExternalCircuitLaw | None = None
     external_circuit_law_id: str | None = None
     bdf_options: BDFOptions = field(default_factory=default_aging_bdf_options)
+    collect_diagnostics: bool = False
 
     def __post_init__(self) -> None:
         if type(self.n_cycles) is not int or self.n_cycles < 1:
@@ -260,6 +266,8 @@ class IodineMPPTProtocol:
                 "incident_power_W_m2": self.probe.incident_power_W_m2,
             },
         }
+        if self.collect_diagnostics:
+            doc["collect_diagnostics"] = True
         encoded = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
@@ -596,6 +604,8 @@ def _evaluate_mppt_checkpoint(
     stage_name: str,
     cons_res: float,
     tracker: IodineConservationTracker,
+    diagnostics_generation_scale: float = 0.0,
+    binding: IodineSystem | None = None,
 ) -> tuple[IodineMPPTCheckpoint, Vector | None]:
     probe = protocol.probe
     frozen_jv: FrozenChemistryJVProbeResult | None = None
@@ -647,6 +657,17 @@ def _evaluate_mppt_checkpoint(
             state = device.state(u_end_scan, voltage_V=float(probe.voltages_V[-1]))
             cons_res = tracker.checkpoint_residual(state)
 
+    diag_res = (
+        diagnose_iodine_carrier_transport(
+            device,
+            state,
+            generation_scale=diagnostics_generation_scale,
+            binding=binding,
+        )
+        if protocol.collect_diagnostics
+        else None
+    )
+
     ckpt = IodineMPPTCheckpoint(
         cycle_index=cycle_index,
         time_s=time_s,
@@ -663,6 +684,7 @@ def _evaluate_mppt_checkpoint(
         dynamic_jv=dynamic_jv,
         external_frozen_jv=ext_frozen,
         external_dynamic_jv=ext_dynamic,
+        diagnostics=diag_res,
     )
     return ckpt, propagated_u
 
@@ -698,6 +720,8 @@ def run_iodine_mppt_protocol(
         stage_name="initial",
         cons_res=0.0,
         tracker=tracker,
+        diagnostics_generation_scale=0.0,
+        binding=binding,
     )
     checkpoints.append(ckpt_0)
     if prop_u0 is not None:
@@ -714,8 +738,10 @@ def run_iodine_mppt_protocol(
         stage_name = f"mppt_cycle_{cycle_idx + 1}"
         sub_intervals = _cycle_subgrid(t_cyc_start, t_cyc_end, dt_update)
 
+        g_last = 0.0
         for sub_a, sub_b in sub_intervals:
             g_k = _eval_generation(protocol, sub_a)
+            g_last = g_k
             circuit_k = _resolve_external_circuit(
                 protocol,
                 time_s=sub_a,
@@ -800,6 +826,8 @@ def run_iodine_mppt_protocol(
             stage_name=stage_name,
             cons_res=cons_res,
             tracker=tracker,
+            diagnostics_generation_scale=g_last,
+            binding=binding,
         )
         checkpoints.append(ckpt_end)
         if prop_u is not None:

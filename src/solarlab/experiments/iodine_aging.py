@@ -22,6 +22,10 @@ from numpy.typing import NDArray
 
 from solarlab.contracts import ContractError, Vector, frozen_array
 from solarlab.equations.iodine_1d import CompiledIodineDevice1D, IodineState1D
+from solarlab.experiments.iodine.diagnostics import (
+    IodineCarrierTransportDiagnostics,
+    diagnose_iodine_carrier_transport,
+)
 from solarlab.experiments.iodine.probes import (
     DynamicJVScanProbeResult,
     FrozenChemistryJVProbeResult,
@@ -101,6 +105,7 @@ class IodineAgingProtocol:
     checkpoint_times_s: tuple[float, ...] = ()
     probe: IodineProbeSpec = field(default_factory=IodineProbeSpec)
     bdf_options: BDFOptions = field(default_factory=_default_aging_bdf_options)
+    collect_diagnostics: bool = False
 
     def __post_init__(self) -> None:
         st = tuple(self.stages)
@@ -120,7 +125,7 @@ class IodineAgingProtocol:
 
     @property
     def sha256(self) -> str:
-        doc = {
+        doc: dict[str, Any] = {
             "schema": IODINE_AGING_SCHEMA,
             "stages": [
                 {
@@ -141,6 +146,8 @@ class IodineAgingProtocol:
                 "incident_power_W_m2": self.probe.incident_power_W_m2,
             },
         }
+        if self.collect_diagnostics:
+            doc["collect_diagnostics"] = True
         encoded = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
@@ -158,6 +165,7 @@ class IodineCheckpointSnapshot:
     conservation_residual_m2: float
     frozen_jv: FrozenChemistryJVProbeResult | None = None
     dynamic_jv: DynamicJVScanProbeResult | None = None
+    diagnostics: IodineCarrierTransportDiagnostics | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +241,11 @@ def run_iodine_aging_protocol(
         f_jv0, d_jv0 = _evaluate_checkpoint_probes(
             device, state_0, protocol.probe, protocol.bdf_options
         )
+        diag_0 = (
+            diagnose_iodine_carrier_transport(device, state_0, generation_scale=0.0)
+            if protocol.collect_diagnostics
+            else None
+        )
         checkpoints.append(
             IodineCheckpointSnapshot(
                 time_s=0.0,
@@ -244,6 +257,7 @@ def run_iodine_aging_protocol(
                 conservation_residual_m2=0.0,
                 frozen_jv=f_jv0,
                 dynamic_jv=d_jv0,
+                diagnostics=diag_0,
             )
         )
 
@@ -282,6 +296,13 @@ def run_iodine_aging_protocol(
             f_jv, d_jv = _evaluate_checkpoint_probes(
                 device, st_ckpt, protocol.probe, protocol.bdf_options
             )
+            diag_ckpt = (
+                diagnose_iodine_carrier_transport(
+                    device, st_ckpt, generation_scale=g_const
+                )
+                if protocol.collect_diagnostics
+                else None
+            )
             checkpoints.append(
                 IodineCheckpointSnapshot(
                     time_s=float(sub_b),
@@ -297,6 +318,7 @@ def run_iodine_aging_protocol(
                     conservation_residual_m2=cons_res,
                     frozen_jv=f_jv,
                     dynamic_jv=d_jv,
+                    diagnostics=diag_ckpt,
                 )
             )
             sub_a = sub_b
@@ -408,6 +430,11 @@ def save_iodine_aging_bundle(
                         "reverse_metrics": _metrics_dict(c.dynamic_jv.reverse_metrics),
                         "forward_metrics": _metrics_dict(c.dynamic_jv.forward_metrics),
                     }
+                ),
+                **(
+                    {"diagnostics": c.diagnostics.to_summary_dict()}
+                    if c.diagnostics is not None
+                    else {}
                 ),
             }
             for i, c in enumerate(result.checkpoints)
