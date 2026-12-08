@@ -32,7 +32,7 @@ from solarlab.solvers.nonlinear import iodine_1d as nonlinear_iodine
 from solarlab.solvers.time import iodine_bdf as time_iodine_bdf
 
 
-def _make_open_absorber_device():
+def _make_open_absorber_device(*, right_escape_m_s: float = 2.0e-2):
     """Realistic ~20% PCE 1-Sun open-boundary perovskite stack (V_mpp ~ 0.89 V < |V_bi|)."""
     base = prepare_bitton_tessler_stack()
     editing = base.to_input().editing_data()
@@ -51,7 +51,7 @@ def _make_open_absorber_device():
         domain_mode="absorber_blocking",
         rate_mode="smoluchowski_capture_radius",
         perovskite_ka_cm3_s=5.0e-11,
-        right_escape_m_s=2.0e-2,
+        right_escape_m_s=right_escape_m_s,
     )
     return compile_iodine_device_1d(prepared, chem, intervals_per_layer=(5, 16, 5))
 
@@ -282,3 +282,27 @@ def test_mppt_tracking_interval_refinement_and_probe_propagation() -> None:
     )
     assert prop_res.completed is True
     assert prop_res.max_relative_conservation_error <= 1.0e-9
+
+
+def test_mppt_multihour_local_time_stepping_avoids_ulp_underflow() -> None:
+    """Multi-segment MPPT past t > 1e4 s must not hit float64 ULP step_underflow."""
+    device = _make_open_absorber_device(right_escape_m_s=1.0e-5)
+    protocol = IodineMPPTProtocol(
+        cycle_duration_s=20000.0,
+        n_cycles=2,
+        mppt_update_interval_s=10000.0,
+        v_min_V=0.0,
+        v_max_V=1.32,
+        max_step_s=1.0e4,
+        probe=IodineProbeSpec(mode="none"),
+    )
+    res = run_iodine_mppt_protocol(device, protocol)
+    assert res.completed is True
+    assert len(res.checkpoints) == 3
+    assert res.checkpoints[-1].time_s == pytest.approx(40000.0)
+    assert len(res.mppt_points) == 5
+    # Step ledger timestamps must be strictly shifted back to global aging time
+    assert res.step_ledger[0].start_s == pytest.approx(0.0)
+    assert res.step_ledger[-1].end_s == pytest.approx(40000.0)
+    assert res.max_relative_conservation_error <= 1.0e-5
+

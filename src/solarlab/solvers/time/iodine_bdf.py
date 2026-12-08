@@ -607,7 +607,13 @@ def solve_iodine_bdf_transient(
         )
         fast_rate = float(np.max(kin.k_b_s_1 + kin.k_c_m3_s * n_est))
         if fast_rate > 0.0:
-            auto_h0 = max(options.min_step_s * 10.0, 0.02 / fast_rate)
+            stop_s = float(interval_s[1])
+            ulp_floor = (
+                16.0 * math.ulp(max(abs(start_s), abs(stop_s), 1.0))
+                if start_s != 0.0
+                else 0.0
+            )
+            auto_h0 = max(options.min_step_s * 10.0, ulp_floor, 0.02 / fast_rate)
             if auto_h0 < options.initial_step_s:
                 eff_options = _dc_replace(options, initial_step_s=auto_h0)
 

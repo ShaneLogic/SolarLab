@@ -163,7 +163,9 @@ def advance_iodine_interval(
     tracker: IodineConservationTracker,
 ) -> tuple[Vector, IodineState1D, float, tuple[IodineStepAccounting, ...]]:
     """Advance one aging sub-interval via BDF and update conservation accounting."""
-    dt_span = float(end_s) - float(start_s)
+    t0 = float(start_s)
+    t1 = float(end_s)
+    dt_span = t1 - t0
     if dt_span <= 0.0:
         raise IodineAgingError(
             f"Aging stage {stage_name!r} received non-positive span "
@@ -174,12 +176,25 @@ def advance_iodine_interval(
         initial_step_s=min(bdf_options.initial_step_s, dt_span * 0.5),
         max_step_s=min(bdf_options.max_step_s, float(max_step_s), dt_span),
     )
-    bdf_res, sub_ledger = solve_iodine_bdf_transient(
+    # Integrate in local elapsed time tau in [0, dt_span] so fast picosecond
+    # chemical restart steps never underflow float64 ULP at multi-hour t0.
+    if t0 == 0.0:
+        local_v_fn = voltage_fn
+        local_g_fn = generation_fn
+    else:
+
+        def local_v_fn(tau: float) -> float:
+            return voltage_fn(t0 + tau)
+
+        def local_g_fn(tau: float) -> float:
+            return generation_fn(t0 + tau)
+
+    bdf_res, raw_ledger = solve_iodine_bdf_transient(
         device,
         u_curr,
-        (float(start_s), float(end_s)),
-        voltage_fn=voltage_fn,
-        generation_fn=generation_fn,
+        (0.0, dt_span),
+        voltage_fn=local_v_fn,
+        generation_fn=local_g_fn,
         options=stg_opts,
     )
     if not bdf_res.completed:
@@ -187,8 +202,15 @@ def advance_iodine_interval(
             f"Aging stage {stage_name!r} failed on [{start_s:.3g}, {end_s:.3g}] s: "
             f"{bdf_res.termination}"
         )
+    if t0 == 0.0:
+        sub_ledger = raw_ledger
+    else:
+        sub_ledger = tuple(
+            replace(acc, start_s=t0 + acc.start_s, end_s=t0 + acc.end_s)
+            for acc in raw_ledger
+        )
     tracker.record_steps(sub_ledger)
     u_next = bdf_res.accepted_coordinates[-1]
-    st_end = device.state(u_next, voltage_V=float(voltage_fn(float(end_s))))
+    st_end = device.state(u_next, voltage_V=float(voltage_fn(t1)))
     cons_res = tracker.checkpoint_residual(st_end)
     return u_next, st_end, cons_res, sub_ledger
