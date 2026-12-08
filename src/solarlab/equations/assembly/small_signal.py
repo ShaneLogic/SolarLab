@@ -41,15 +41,19 @@ from scipy.sparse import csc_matrix, lil_matrix
 from solarlab.contracts import ContractError
 from solarlab.contracts.units import ELEMENTARY_CHARGE_C as Q
 from solarlab.equations.assembly.iodine_1d import (
+    ELECTRON,
+    HOLE,
     IODIDE,
     POTENTIAL,
     AssembledConstrainedIodine1DProblem,
     AssembledIodine1DProblem,
+    frozen_chemistry_electronic_system,
     iodine_system,
 )
 from solarlab.equations.assembly.iodine_vacancy_terms import IODIDE_VACANCY
 from solarlab.equations.assembly.ionic_1d import AssembledIonic1DProblem, AssembledMultipleIonic1DProblem
 from solarlab.equations.assembly.quasi_fermi import quasi_fermi_potential_tangents
+from solarlab.equations.assembly.terms import FaceValue
 from solarlab.equations.dc_1d import CapabilityError, DC1DProblem
 from solarlab.equations.iodine_1d import CompiledIodineDevice1D, IodineState1D
 from solarlab.equations.ionic_1d import CompiledIonicDevice1D, IonicState1D
@@ -875,10 +879,48 @@ def _iodine_carrier_flux_perturbation_m2_s(
     problem: AssembledIodine1DProblem,
     state: IodineState1D,
     fixed_x: ComplexVector,
+    chem_mode: str = "mobile",
 ) -> tuple[ComplexVector, ComplexVector]:
     """Perturbed interior electron and hole particle fluxes [m^-2 s^-1]."""
-    comp = problem.device.electronic_component
-    n_c = problem.device.node_count
+    dev = problem.device
+    comp = dev.electronic_component
+    n_c = dev.node_count
+    if dev.has_vacancy_mobility_coupling:
+        assert problem.binding is not None
+        ev_state = problem.binding.assembler.state(state.u, problem.inputs)
+        if ev_state is None:
+            raise FloatingPointError("inadmissible operating state in carrier AC flux")
+        carrier_eval = problem.binding.carrier_transport.evaluate(
+            ev_state, derivatives=True
+        )
+        dep_x: dict[str, ComplexVector] = {
+            POTENTIAL: fixed_x[:n_c],
+            ELECTRON: fixed_x[n_c : 2 * n_c],
+            HOLE: fixed_x[2 * n_c : 3 * n_c],
+        }
+        if chem_mode != "frozen":
+            idx = dev.chem_node_indices
+            for sp in (IODIDE, IODIDE_VACANCY):
+                if sp in dev.chem_slices:
+                    vec_sp: ComplexVector = np.zeros(n_c, dtype=np.complex128)
+                    vec_sp[idx] = fixed_x[dev.chem_slices[sp]]
+                    dep_x[sp] = vec_sp
+        out_m3: list[ComplexVector] = []
+        for block in (ELECTRON, HOLE):
+            fv = cast(FaceValue, carrier_eval[block])
+            df_blk: ComplexVector = np.zeros(n_c - 1, dtype=np.complex128)
+            for dep, left_val in fv.left.items():
+                if dep not in dep_x:
+                    continue
+                x_dep = dep_x[dep]
+                df_blk = (
+                    df_blk
+                    + np.asarray(left_val, dtype=np.float64) * x_dep[:-1]
+                    + np.asarray(fv.right[dep], dtype=np.float64) * x_dep[1:]
+                )
+            out_m3.append(df_blk)
+        return out_m3[0], out_m3[1]
+
     u_0 = state.u[: 3 * n_c]
     cf = problem.carrier_fluxes(state.u)
     vt = comp.thermal_voltage_V
@@ -1091,7 +1133,19 @@ class AssembledIodineSmallSignal1D:
             j_work = lil_matrix(self.jacobian, dtype=np.float64)
             k_work = lil_matrix(self.storage_jacobian, dtype=np.float64)
             dc_prob = DC1DProblem(comp, v_op, g_scale)
-            j_dc = dc_prob.jacobian(self.operating_state.u[: 3 * n_c])
+            if device.has_vacancy_coupling:
+                f_sys = frozen_chemistry_electronic_system(device)
+                _, j_dc_opt = f_sys.evaluate_electronic(
+                    self.operating_state.u[: 3 * n_c],
+                    self.operating_state.u[3 * n_c :],
+                    voltage_V=v_op,
+                    generation_scale=g_scale,
+                    derivatives=True,
+                )
+                assert j_dc_opt is not None
+                j_dc = j_dc_opt
+            else:
+                j_dc = dc_prob.jacobian(self.operating_state.u[: 3 * n_c])
             k_dc = dc_prob.storage_jacobian(self.operating_state.u[: 3 * n_c])
             j_work[: 3 * n_c, :] = 0.0
             k_work[: 3 * n_c, :] = 0.0
@@ -1208,7 +1262,7 @@ class AssembledIodineSmallSignal1D:
 
         omega = 2.0 * math.pi * frequency
         dfn, dfp = _iodine_carrier_flux_perturbation_m2_s(
-            self.problem, self.operating_state, x_fixed
+            self.problem, self.operating_state, x_fixed, chem_mode=chem_mode
         )
         df_iodide = _iodine_charged_species_flux_perturbation_m2_s(
             self.problem, self.operating_state, x_fixed, IODIDE, chem_mode

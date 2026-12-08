@@ -17,7 +17,11 @@ from scipy.sparse import block_diag, csc_matrix, diags, eye
 
 from solarlab.contracts import Vector, frozen_array
 from solarlab.contracts.units import ELEMENTARY_CHARGE_C as Q
-from solarlab.equations.assembly.iodine_1d import IodineSystem
+from solarlab.equations.assembly.iodine_1d import (
+    IodineFrozenElectronicSystem,
+    IodineSystem,
+    frozen_chemistry_electronic_system,
+)
 from solarlab.equations.dc_1d import DC1DProblem
 from solarlab.equations.iodine_1d import IODIDE_VACANCY, CompiledIodineDevice1D
 from solarlab.solvers.nonlinear.newton import NewtonSettings, factorize, solve_newton
@@ -317,6 +321,10 @@ def solve_frozen_chemistry_electronic_1d(
     )
 
     # Static space-charge contribution of frozen iodide/vacancy profiles in interior Gauss cells
+    use_m3_frozen = device.has_vacancy_coupling
+    m3_frozen_sys: IodineFrozenElectronicSystem | None = (
+        frozen_chemistry_electronic_system(device) if use_m3_frozen else None
+    )
     _, _, _, cm_frozen, _, _, _, _, _ = device.fields_and_tangents(u, voltage_V=v_from)
     cv_frozen = (
         device.vacancy_density_and_tangent(u)[0]
@@ -336,11 +344,19 @@ def solve_frozen_chemistry_electronic_1d(
         return res_v
 
     u_cur = np.array(u, dtype=np.float64, copy=True)
-    p_check = DC1DProblem(comp, v_from, g_target)
-    need_light_ramp = (
-        float(np.max(np.abs(_f_dc_frozen(u_cur[:n_elec], p_check)[n_c:n_elec]))) * Q
-        > 1.0e-2
-    )
+    if use_m3_frozen:
+        assert m3_frozen_sys is not None
+        f_check, _ = m3_frozen_sys.evaluate_electronic(
+            u_cur[:n_elec],
+            u_chem,
+            voltage_V=v_from,
+            generation_scale=g_target,
+            derivatives=False,
+        )
+    else:
+        p_check = DC1DProblem(comp, v_from, g_target)
+        f_check = _f_dc_frozen(u_cur[:n_elec], p_check)
+    need_light_ramp = float(np.max(np.abs(f_check[n_c:n_elec]))) * Q > 1.0e-2
     stages: list[tuple[float, float]] = []
     if need_light_ramp:
         if g_target > 0.0:
@@ -364,25 +380,61 @@ def solve_frozen_chemistry_electronic_1d(
     while stack:
         vs, gs, depth = stack.pop()
         u_try = harmonic_voltage_lift(device, u_cur, cur_v, vs)
-        dc_prob = DC1DProblem(comp, vs, gs)
+        if use_m3_frozen:
+            assert m3_frozen_sys is not None
 
-        def _f_e(ue: Vector, _dp: DC1DProblem = dc_prob) -> Vector:
-            return _f_dc_frozen(ue, _dp)
+            def _f_e_m3(
+                ue: Vector,
+                _fs: IodineFrozenElectronicSystem = m3_frozen_sys,
+                _v: float = vs,
+                _g: float = gs,
+            ) -> Vector:
+                fv, _ = _fs.evaluate_electronic(
+                    ue, u_chem, voltage_V=_v, generation_scale=_g, derivatives=False
+                )
+                return fv
 
-        def _j_e(ue: Vector, _dp: DC1DProblem = dc_prob) -> csc_matrix:
-            return _dp.jacobian(ue)
+            def _j_e_m3(
+                ue: Vector,
+                _fs: IodineFrozenElectronicSystem = m3_frozen_sys,
+                _v: float = vs,
+                _g: float = gs,
+            ) -> csc_matrix:
+                _, jv = _fs.evaluate_electronic(
+                    ue, u_chem, voltage_V=_v, generation_scale=_g, derivatives=True
+                )
+                assert jv is not None
+                return jv
+
+            f_stage: Callable[[Vector], Vector] = _f_e_m3
+            j_stage: Callable[[Vector], csc_matrix] = _j_e_m3
+        else:
+            dc_prob = DC1DProblem(comp, vs, gs)
+
+            def _f_e_dc(ue: Vector, _dp: DC1DProblem = dc_prob) -> Vector:
+                return _f_dc_frozen(ue, _dp)
+
+            def _j_e_dc(ue: Vector, _dp: DC1DProblem = dc_prob) -> csc_matrix:
+                return _dp.jacobian(ue)
+
+            f_stage = _f_e_dc
+            j_stage = _j_e_dc
 
         if gs > cur_g:
             # Lift 3N carriers in linear density space against frozen iodide field
-            def _f_full(uf: Vector, _dp: DC1DProblem = dc_prob) -> Vector:
+            def _f_full(
+                uf: Vector, _fe: Callable[[Vector], Vector] = f_stage
+            ) -> Vector:
                 out = np.zeros_like(uf)
-                out[:n_elec] = _f_dc_frozen(uf[:n_elec], _dp)
+                out[:n_elec] = _fe(uf[:n_elec])
                 return out
 
-            def _j_full(uf: Vector, _dp: DC1DProblem = dc_prob) -> csc_matrix:
+            def _j_full(
+                uf: Vector, _je: Callable[[Vector], csc_matrix] = j_stage
+            ) -> csc_matrix:
                 return csc_matrix(
                     block_diag(
-                        (_dp.jacobian(uf[:n_elec]), eye(uf.size - n_elec, format="csc")),
+                        (_je(uf[:n_elec]), eye(uf.size - n_elec, format="csc")),
                         format="csc",
                     )
                 )
@@ -392,7 +444,7 @@ def solve_frozen_chemistry_electronic_1d(
             )
 
         res = solve_newton(
-            CallableProblem(_f_e, _j_e),
+            CallableProblem(f_stage, j_stage),
             u_try[:n_elec],
             settings,
             convergence_norm=elec_norm,
@@ -410,6 +462,12 @@ def solve_frozen_chemistry_electronic_1d(
                 res,
             )
 
+    if use_m3_frozen:
+        assert m3_frozen_sys is not None
+        j_mean = m3_frozen_sys.electronic_current_density_A_m2(
+            u_cur, voltage_V=v_target, generation_scale=g_target
+        )
+        return frozen_array(u_cur), j_mean
     final_dc = DC1DProblem(comp, v_target, g_target)
     j_elec_faces = final_dc.current_density(u_cur[:n_elec])
     dx = np.diff(comp.nodes_m)

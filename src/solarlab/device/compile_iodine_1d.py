@@ -29,6 +29,7 @@ from solarlab.equations.iodine_1d import (
     ContactReactionMode,
     IodineBoundaryPortSpec,
     IodineDomainMode,
+    VacancyCouplingParameters1D,
     VacancyMode,
 )
 from solarlab.mesh.geometry import (
@@ -119,6 +120,16 @@ class IodineLayerSpec:
     k_minus_g_m3_s: float | None = None
     frenkel_redr_exponent: float = 0.0
     frenkel_redr_reference_m3: float = 1.0e20
+    # Optional M3 local vacancy-to-SRH and ionized-defect mobility scattering
+    vacancy_srh_sigma_n_m2: float = 0.0
+    vacancy_srh_sigma_p_m2: float = 0.0
+    vacancy_srh_yield: float = 0.0
+    vacancy_srh_threshold_m3: float = 0.0
+    vacancy_srh_scale_m3: float | None = None
+    vacancy_srh_thermal_velocity_m_s: float = 1.0e5
+    vacancy_mobility_scatter: float = 0.0
+    vacancy_mobility_scatter_n: float | None = None
+    vacancy_mobility_scatter_p: float | None = None
 
     def __post_init__(self) -> None:
         if not self.layer_id:
@@ -153,6 +164,11 @@ class IodineLayerSpec:
             "N_lat_m3",
             "k_g_m3_s",
             "frenkel_redr_exponent",
+            "vacancy_srh_sigma_n_m2",
+            "vacancy_srh_sigma_p_m2",
+            "vacancy_srh_yield",
+            "vacancy_srh_threshold_m3",
+            "vacancy_mobility_scatter",
         ):
             val = float(getattr(self, name))
             if not math.isfinite(val) or val < 0.0:
@@ -166,6 +182,7 @@ class IodineLayerSpec:
             "partition_mol",
             "partition_vacancy",
             "frenkel_redr_reference_m3",
+            "vacancy_srh_thermal_velocity_m_s",
         ):
             pval = float(getattr(self, pname))
             if not math.isfinite(pval) or pval <= 0.0:
@@ -179,6 +196,26 @@ class IodineLayerSpec:
             if not math.isfinite(kmg_val) or kmg_val < 0.0:
                 raise ContractError("k_minus_g_m3_s_must_be_finite_nonnegative")
             object.__setattr__(self, "k_minus_g_m3_s", kmg_val)
+
+        if self.vacancy_srh_scale_m3 is not None:
+            vsc = float(self.vacancy_srh_scale_m3)
+            if not math.isfinite(vsc) or vsc < 0.0:
+                raise ContractError("vacancy_srh_scale_m3_must_be_finite_nonnegative")
+            if self.vacancy_srh_threshold_m3 > 0.0 and vsc <= 0.0:
+                raise ContractError("vacancy_srh_threshold_requires_positive_scale")
+            object.__setattr__(self, "vacancy_srh_scale_m3", vsc)
+        elif self.vacancy_srh_threshold_m3 > 0.0:
+            object.__setattr__(
+                self, "vacancy_srh_scale_m3", 0.1 * self.vacancy_srh_threshold_m3
+            )
+
+        for opt_mob in ("vacancy_mobility_scatter_n", "vacancy_mobility_scatter_p"):
+            raw_m = getattr(self, opt_mob)
+            if raw_m is not None:
+                mval = float(raw_m)
+                if not math.isfinite(mval) or mval < 0.0:
+                    raise ContractError(f"{opt_mob}_must_be_finite_nonnegative")
+                object.__setattr__(self, opt_mob, mval)
 
         comp_donor = (
             self.initial_iodide_m3
@@ -223,6 +260,27 @@ class IodineLayerSpec:
         ):
             raise ContractError("initial_vacancy_must_be_below_positive_N_lat_m3")
 
+        has_vac_coupling = (
+            (
+                self.vacancy_srh_yield > 0.0
+                and (
+                    self.vacancy_srh_sigma_n_m2 > 0.0
+                    or self.vacancy_srh_sigma_p_m2 > 0.0
+                )
+            )
+            or self.vacancy_mobility_scatter > 0.0
+            or (
+                self.vacancy_mobility_scatter_n is not None
+                and self.vacancy_mobility_scatter_n > 0.0
+            )
+            or (
+                self.vacancy_mobility_scatter_p is not None
+                and self.vacancy_mobility_scatter_p > 0.0
+            )
+        )
+        if has_vac_coupling and self.vacancy_mode == "static":
+            raise ContractError("vacancy_coupling_requires_mobile_vacancy_mode")
+
     @classmethod
     def from_cgs(
         cls,
@@ -263,6 +321,15 @@ class IodineLayerSpec:
         k_minus_g_cm3_s: float | None = None,
         frenkel_redr_exponent: float = 0.0,
         frenkel_redr_reference_cm3: float = 1.0e14,
+        vacancy_srh_sigma_n_cm2: float = 0.0,
+        vacancy_srh_sigma_p_cm2: float = 0.0,
+        vacancy_srh_yield: float = 0.0,
+        vacancy_srh_threshold_cm3: float = 0.0,
+        vacancy_srh_scale_cm3: float | None = None,
+        vacancy_srh_thermal_velocity_cm_s: float = 1.0e7,
+        vacancy_mobility_scatter_V_s_cm: float = 0.0,
+        vacancy_mobility_scatter_n_V_s_cm: float | None = None,
+        vacancy_mobility_scatter_p_V_s_cm: float | None = None,
     ) -> IodineLayerSpec:
         """Construct SI layer specification directly from literature CGS units."""
         return cls(
@@ -318,6 +385,98 @@ class IodineLayerSpec:
             ),
             frenkel_redr_exponent=frenkel_redr_exponent,
             frenkel_redr_reference_m3=frenkel_redr_reference_cm3 * 1.0e6,
+            vacancy_srh_sigma_n_m2=vacancy_srh_sigma_n_cm2 * 1.0e-4,
+            vacancy_srh_sigma_p_m2=vacancy_srh_sigma_p_cm2 * 1.0e-4,
+            vacancy_srh_yield=vacancy_srh_yield,
+            vacancy_srh_threshold_m3=vacancy_srh_threshold_cm3 * 1.0e6,
+            vacancy_srh_scale_m3=(
+                None
+                if vacancy_srh_scale_cm3 is None
+                else vacancy_srh_scale_cm3 * 1.0e6
+            ),
+            vacancy_srh_thermal_velocity_m_s=vacancy_srh_thermal_velocity_cm_s * 1.0e-2,
+            vacancy_mobility_scatter=vacancy_mobility_scatter_V_s_cm * 1.0e-2,
+            vacancy_mobility_scatter_n=(
+                None
+                if vacancy_mobility_scatter_n_V_s_cm is None
+                else vacancy_mobility_scatter_n_V_s_cm * 1.0e-2
+            ),
+            vacancy_mobility_scatter_p=(
+                None
+                if vacancy_mobility_scatter_p_V_s_cm is None
+                else vacancy_mobility_scatter_p_V_s_cm * 1.0e-2
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IodineInterfaceVacancySRHSpec:
+    """Optional heterointerface SRH velocity ``S_if(c_V|_if)`` declaration (M3).
+
+    Associates an adjacent layer interface ``(left_layer_id, right_layer_id)``
+    with surface recombination velocities
+    ``S_{n,p}(c_V) = S_{n,p,0} + k_{S,{n,p}} * softplus_scaled(c_V - c_th)``
+    in SI units [m/s], where ``k_S = sigma_if * v_th * gamma_if`` [m^4/s].
+    """
+
+    left_layer_id: str
+    right_layer_id: str
+    S_n_0_m_s: float = 0.0
+    S_p_0_m_s: float = 0.0
+    k_S_n_m4_s: float = 0.0
+    k_S_p_m4_s: float = 0.0
+    threshold_m3: float = 0.0
+    scale_m3: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.left_layer_id or not self.right_layer_id:
+            raise ContractError("interface_vacancy_srh_requires_layer_ids")
+        if self.left_layer_id == self.right_layer_id:
+            raise ContractError("interface_vacancy_srh_requires_distinct_layers")
+        for name in (
+            "S_n_0_m_s",
+            "S_p_0_m_s",
+            "k_S_n_m4_s",
+            "k_S_p_m4_s",
+            "threshold_m3",
+        ):
+            val = float(getattr(self, name))
+            if not math.isfinite(val) or val < 0.0:
+                raise ContractError(f"{name}_must_be_finite_nonnegative")
+            object.__setattr__(self, name, val)
+        if self.scale_m3 is not None:
+            sc = float(self.scale_m3)
+            if not math.isfinite(sc) or sc < 0.0:
+                raise ContractError("scale_m3_must_be_finite_nonnegative")
+            if self.threshold_m3 > 0.0 and sc <= 0.0:
+                raise ContractError("vacancy_interface_srh_threshold_requires_positive_scale")
+            object.__setattr__(self, "scale_m3", sc)
+        elif self.threshold_m3 > 0.0:
+            object.__setattr__(self, "scale_m3", 0.1 * self.threshold_m3)
+
+    @classmethod
+    def from_cgs(
+        cls,
+        left_layer_id: str,
+        right_layer_id: str,
+        *,
+        S_n_0_cm_s: float = 0.0,
+        S_p_0_cm_s: float = 0.0,
+        k_S_n_cm4_s: float = 0.0,
+        k_S_p_cm4_s: float = 0.0,
+        threshold_cm3: float = 0.0,
+        scale_cm3: float | None = None,
+    ) -> IodineInterfaceVacancySRHSpec:
+        """Construct SI interface vacancy-SRH spec from CGS units."""
+        return cls(
+            left_layer_id=left_layer_id,
+            right_layer_id=right_layer_id,
+            S_n_0_m_s=S_n_0_cm_s * 1.0e-2,
+            S_p_0_m_s=S_p_0_cm_s * 1.0e-2,
+            k_S_n_m4_s=k_S_n_cm4_s * 1.0e-8,
+            k_S_p_m4_s=k_S_p_cm4_s * 1.0e-8,
+            threshold_m3=threshold_cm3 * 1.0e6,
+            scale_m3=None if scale_cm3 is None else scale_cm3 * 1.0e6,
         )
 
 
@@ -350,6 +509,7 @@ class IodineChemistryDeclaration:
     steric_diffusion_only: bool = True
     vacancy_mode: VacancyMode | None = None
     frenkel_lattice_closure: FrenkelLatticeClosure | None = None
+    interface_vacancy_srh: tuple[IodineInterfaceVacancySRHSpec, ...] = ()
 
     def __post_init__(self) -> None:
         items = tuple(self.layers)
@@ -358,6 +518,10 @@ class IodineChemistryDeclaration:
         ids = [item.layer_id for item in items]
         if len(set(ids)) != len(ids):
             raise ContractError("duplicate_iodine_layer_id")
+        ifaces = tuple(self.interface_vacancy_srh)
+        iface_pairs = [(item.left_layer_id, item.right_layer_id) for item in ifaces]
+        if len(set(iface_pairs)) != len(iface_pairs):
+            raise ContractError("duplicate_interface_vacancy_srh_spec")
         if self.vacancy_mode is not None and self.vacancy_mode not in _VACANCY_MODES:
             raise ContractError("unknown_iodine_vacancy_mode")
         if (
@@ -388,7 +552,29 @@ class IodineChemistryDeclaration:
         )
         if any_vac_rxn and resolved != "mobile":
             raise ContractError("dynamic_vacancy_generation_requires_mobile_vacancy_mode")
+        any_vac_coupling = bool(ifaces) or any(
+            (
+                item.vacancy_srh_yield > 0.0
+                and (
+                    item.vacancy_srh_sigma_n_m2 > 0.0
+                    or item.vacancy_srh_sigma_p_m2 > 0.0
+                )
+            )
+            or item.vacancy_mobility_scatter > 0.0
+            or (
+                item.vacancy_mobility_scatter_n is not None
+                and item.vacancy_mobility_scatter_n > 0.0
+            )
+            or (
+                item.vacancy_mobility_scatter_p is not None
+                and item.vacancy_mobility_scatter_p > 0.0
+            )
+            for item in items
+        )
+        if any_vac_coupling and resolved != "mobile":
+            raise ContractError("vacancy_coupling_requires_mobile_vacancy_mode")
         object.__setattr__(self, "layers", items)
+        object.__setattr__(self, "interface_vacancy_srh", ifaces)
         object.__setattr__(self, "vacancy_mode", resolved)
 
 
@@ -421,6 +607,15 @@ def bitton_tessler_2023_table_s1_chemistry(
     frenkel_lattice_closure: FrenkelLatticeClosure | None = None,
     frenkel_redr_exponent: float = 0.0,
     frenkel_redr_reference_cm3: float = 1.0e14,
+    perovskite_vacancy_srh_sigma_n_cm2: float = 0.0,
+    perovskite_vacancy_srh_sigma_p_cm2: float = 0.0,
+    perovskite_vacancy_srh_yield: float = 0.0,
+    perovskite_vacancy_srh_threshold_cm3: float = 0.0,
+    perovskite_vacancy_srh_scale_cm3: float | None = None,
+    perovskite_vacancy_mobility_scatter_V_s_cm: float = 0.0,
+    hbl_vacancy_mobility_scatter_V_s_cm: float = 0.0,
+    ebl_vacancy_mobility_scatter_V_s_cm: float = 0.0,
+    interface_vacancy_srh: tuple[IodineInterfaceVacancySRHSpec, ...] = (),
 ) -> IodineChemistryDeclaration:
     """Return Bitton & Tessler (2023) SI Table S1 iodine parameters."""
     unreactive = float(perovskite_ka_cm3_s) == 0.0
@@ -451,6 +646,12 @@ def bitton_tessler_2023_table_s1_chemistry(
         k_g_cm3_s=perovskite_k_g_cm3_s,
         frenkel_redr_exponent=frenkel_redr_exponent,
         frenkel_redr_reference_cm3=frenkel_redr_reference_cm3,
+        vacancy_srh_sigma_n_cm2=perovskite_vacancy_srh_sigma_n_cm2,
+        vacancy_srh_sigma_p_cm2=perovskite_vacancy_srh_sigma_p_cm2,
+        vacancy_srh_yield=perovskite_vacancy_srh_yield,
+        vacancy_srh_threshold_cm3=perovskite_vacancy_srh_threshold_cm3,
+        vacancy_srh_scale_cm3=perovskite_vacancy_srh_scale_cm3,
+        vacancy_mobility_scatter_V_s_cm=perovskite_vacancy_mobility_scatter_V_s_cm,
     )
     if domain_mode == "absorber_blocking":
         layers: tuple[IodineLayerSpec, ...] = (pvk,)
@@ -474,6 +675,7 @@ def bitton_tessler_2023_table_s1_chemistry(
             volumetric_mol_escape_s_1=hbl_volumetric_mol_escape_s_1,
             D_vacancy_cm2_s=transport_D_vacancy_cm2_s,
             partition_vacancy=transport_partition_vacancy,
+            vacancy_mobility_scatter_V_s_cm=hbl_vacancy_mobility_scatter_V_s_cm,
         )
         ebl = IodineLayerSpec.from_cgs(
             ebl_layer_id,
@@ -494,6 +696,7 @@ def bitton_tessler_2023_table_s1_chemistry(
             volumetric_mol_escape_s_1=ebl_volumetric_mol_escape_s_1,
             D_vacancy_cm2_s=transport_D_vacancy_cm2_s,
             partition_vacancy=transport_partition_vacancy,
+            vacancy_mobility_scatter_V_s_cm=ebl_vacancy_mobility_scatter_V_s_cm,
         )
         layers = (hbl, pvk, ebl)
     lb = (
@@ -516,6 +719,7 @@ def bitton_tessler_2023_table_s1_chemistry(
         initialize_equilibrium_split=initialize_equilibrium_split and not unreactive,
         vacancy_mode=vacancy_mode,
         frenkel_lattice_closure=frenkel_lattice_closure,
+        interface_vacancy_srh=interface_vacancy_srh,
     )
 
 
@@ -707,6 +911,13 @@ def compile_iodine_device_1d(
     k_mg_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
     redr_exp_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
     redr_ref_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    srh_kn_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    srh_kp_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    srh_th_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    srh_sc_arr: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    srh_act_w: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
+    mob_alpha_e_faces: NDArray[np.float64] = np.zeros(n_count - 1, dtype=np.float64)
+    mob_alpha_h_faces: NDArray[np.float64] = np.zeros(n_count - 1, dtype=np.float64)
     w_accum: NDArray[np.float64] = np.zeros(m_count, dtype=np.float64)
 
     d_minus_faces: NDArray[np.float64] = np.zeros(m_faces, dtype=np.float64)
@@ -744,6 +955,30 @@ def compile_iodine_device_1d(
 
     d_elec_chem = component.parameters.electron_diffusivity_m2_s[chem_indices]
     d_hole_chem = component.parameters.hole_diffusivity_m2_s[chem_indices]
+    d_e_faces_comp = component.electron_diffusivity_faces_m2_s
+    d_h_faces_comp = component.hole_diffusivity_faces_m2_s
+    vt_comp = component.thermal_voltage_V
+    active_layer_ids = {item[0] for item in active_spans}
+    for raw_spec in chemistry.layers:
+        if raw_spec.layer_id in active_layer_ids:
+            continue
+        if raw_spec.vacancy_srh_yield > 0.0 and (
+            raw_spec.vacancy_srh_sigma_n_m2 > 0.0
+            or raw_spec.vacancy_srh_sigma_p_m2 > 0.0
+        ):
+            raise ContractError("vacancy_srh_coupling_requires_active_chem_layer")
+        if (
+            raw_spec.vacancy_mobility_scatter > 0.0
+            or (
+                raw_spec.vacancy_mobility_scatter_n is not None
+                and raw_spec.vacancy_mobility_scatter_n > 0.0
+            )
+            or (
+                raw_spec.vacancy_mobility_scatter_p is not None
+                and raw_spec.vacancy_mobility_scatter_p > 0.0
+            )
+        ):
+            raise ContractError("vacancy_mobility_scatter_requires_active_chem_layer")
 
     for l_id, c_left, c_right in active_spans:
         spec = spec_by_id[l_id]
@@ -818,6 +1053,39 @@ def compile_iodine_device_1d(
             k_mg_arr[sl] += sub_w * spec.k_minus_g_m3_s
         redr_exp_arr[sl] += sub_w * spec.frenkel_redr_exponent
         redr_ref_arr[sl] += sub_w * spec.frenkel_redr_reference_m3
+        k_srh_n = (
+            spec.vacancy_srh_sigma_n_m2
+            * spec.vacancy_srh_thermal_velocity_m_s
+            * spec.vacancy_srh_yield
+        )
+        k_srh_p = (
+            spec.vacancy_srh_sigma_p_m2
+            * spec.vacancy_srh_thermal_velocity_m_s
+            * spec.vacancy_srh_yield
+        )
+        srh_kn_arr[sl] += sub_w * k_srh_n
+        srh_kp_arr[sl] += sub_w * k_srh_p
+        if k_srh_n > 0.0 or k_srh_p > 0.0:
+            srh_th_arr[sl] += sub_w * spec.vacancy_srh_threshold_m3
+            srh_sc_arr[sl] += sub_w * (
+                0.0 if spec.vacancy_srh_scale_m3 is None else spec.vacancy_srh_scale_m3
+            )
+            srh_act_w[sl] += sub_w
+        beta_n = (
+            spec.vacancy_mobility_scatter
+            if spec.vacancy_mobility_scatter_n is None
+            else spec.vacancy_mobility_scatter_n
+        )
+        beta_p = (
+            spec.vacancy_mobility_scatter
+            if spec.vacancy_mobility_scatter_p is None
+            else spec.vacancy_mobility_scatter_p
+        )
+        if beta_n > 0.0 or beta_p > 0.0:
+            e_l = int(chem_indices[c_left])
+            e_r = int(chem_indices[c_right])
+            mob_alpha_e_faces[e_l:e_r] = (d_e_faces_comp[e_l:e_r] / vt_comp) * beta_n
+            mob_alpha_h_faces[e_l:e_r] = (d_h_faces_comp[e_l:e_r] / vt_comp) * beta_p
         if site_limit is not None:
             assert spec.iodide_site_limit_m3 is not None
             site_limit[sl] += sub_w * spec.iodide_site_limit_m3
@@ -881,6 +1149,11 @@ def compile_iodine_device_1d(
     k_mg_arr *= inv_w
     redr_exp_arr *= inv_w
     redr_ref_arr *= inv_w
+    srh_kn_arr *= inv_w
+    srh_kp_arr *= inv_w
+    safe_srh_w = np.where(srh_act_w > 0.0, srh_act_w, 1.0)
+    srh_th_arr = np.where(srh_act_w > 0.0, srh_th_arr / safe_srh_w, 0.0)
+    srh_sc_arr = np.where(srh_act_w > 0.0, srh_sc_arr / safe_srh_w, 0.0)
     for span_i in range(len(active_spans) - 1):
         shared_c = active_spans[span_i][2]
         sp_l = spec_by_id[active_spans[span_i][0]]
@@ -1130,6 +1403,116 @@ def compile_iodine_device_1d(
         else None
     )
 
+    # Compile optional M3 local vacancy-to-electronic coupling parameters
+    has_bulk_vac_srh = bool(np.any(srh_kn_arr > 0.0) or np.any(srh_kp_arr > 0.0))
+    has_mob_vac_scatter = bool(
+        np.any(mob_alpha_e_faces > 0.0) or np.any(mob_alpha_h_faces > 0.0)
+    )
+    has_iface_vac_srh = len(chemistry.interface_vacancy_srh) > 0
+    vac_coupling: VacancyCouplingParameters1D | None = None
+    if has_bulk_vac_srh or has_mob_vac_scatter or has_iface_vac_srh:
+        if vac_mode != "mobile":
+            raise ContractError("vacancy_coupling_requires_mobile_vacancy_mode")
+        recomb_coeffs = component.recombination.coefficients
+        if has_bulk_vac_srh and component.recombination.explicit_defects is not None:
+            raise CapabilityError(
+                "bulk vacancy-SRH coupling is not yet supported alongside explicit neutral defect models"
+            )
+        if has_mob_vac_scatter:
+            if component.field_transport is not None:
+                raise CapabilityError(
+                    "vacancy mobility scattering is incompatible with field-dependent transport"
+                )
+            if component.interface_model is not None:
+                raise CapabilityError(
+                    "vacancy mobility scattering is incompatible with two-sided interface plane closures"
+                )
+
+        srh_kwargs: dict[str, object] = {}
+        if has_bulk_vac_srh:
+            tau_n_c = recomb_coeffs.tau_n_s[chem_indices]
+            tau_p_c = recomb_coeffs.tau_p_s[chem_indices]
+            with np.errstate(divide="ignore"):
+                rn0_c = np.where(np.isfinite(tau_n_c), 1.0 / tau_n_c, 0.0)
+                rp0_c = np.where(np.isfinite(tau_p_c), 1.0 / tau_p_c, 0.0)
+            srh_kwargs = {
+                "srh_r_n0_s_1": frozen_array(rn0_c),
+                "srh_r_p0_s_1": frozen_array(rp0_c),
+                "srh_ni_sq_m6": frozen_array(recomb_coeffs.ni_sq_m6[chem_indices]),
+                "srh_n1_m3": frozen_array(recomb_coeffs.n1_m3[chem_indices]),
+                "srh_p1_m3": frozen_array(recomb_coeffs.p1_m3[chem_indices]),
+                "srh_rate_coeff_n_m3_s": frozen_array(srh_kn_arr),
+                "srh_rate_coeff_p_m3_s": frozen_array(srh_kp_arr),
+                "srh_threshold_m3": frozen_array(srh_th_arr),
+                "srh_scale_m3": frozen_array(srh_sc_arr),
+            }
+
+        mob_kwargs: dict[str, object] = {}
+        if has_mob_vac_scatter:
+            mob_kwargs = {
+                "mobility_alpha_e_faces_m3": frozen_array(mob_alpha_e_faces),
+                "mobility_alpha_h_faces_m3": frozen_array(mob_alpha_h_faces),
+            }
+
+        iface_kwargs: dict[str, object] = {}
+        if has_iface_vac_srh:
+            adj_map: dict[tuple[str, str], int] = {
+                (layer_spans[i][0], layer_spans[i + 1][0]): layer_spans[i][2]
+                for i in range(len(layer_spans) - 1)
+            }
+            c_start = int(chem_indices[0])
+            c_end = int(chem_indices[-1])
+            e_nodes_list: list[int] = []
+            c_nodes_list: list[int] = []
+            labels_list: list[str] = []
+            sn0_list: list[float] = []
+            sp0_list: list[float] = []
+            ksn_list: list[float] = []
+            ksp_list: list[float] = []
+            th_list: list[float] = []
+            sc_list: list[float] = []
+            for ispec in chemistry.interface_vacancy_srh:
+                pair = (ispec.left_layer_id, ispec.right_layer_id)
+                if pair not in adj_map:
+                    raise ContractError("unknown_or_nonadjacent_interface_vacancy_srh")
+                e_node = adj_map[pair]
+                if not (c_start <= e_node <= c_end):
+                    raise ContractError("interface_vacancy_srh_outside_chem_domain")
+                e_nodes_list.append(e_node)
+                c_nodes_list.append(e_node - c_start)
+                labels_list.append(f"{ispec.left_layer_id}/{ispec.right_layer_id}")
+                sn0_list.append(ispec.S_n_0_m_s)
+                sp0_list.append(ispec.S_p_0_m_s)
+                ksn_list.append(ispec.k_S_n_m4_s)
+                ksp_list.append(ispec.k_S_p_m4_s)
+                th_list.append(ispec.threshold_m3)
+                sc_list.append(0.0 if ispec.scale_m3 is None else ispec.scale_m3)
+            e_arr: NDArray[np.intp] = np.asarray(e_nodes_list, dtype=np.intp)
+            c_arr: NDArray[np.intp] = np.asarray(c_nodes_list, dtype=np.intp)
+            iface_kwargs = {
+                "interface_elec_nodes": e_arr,
+                "interface_chem_nodes": c_arr,
+                "interface_labels": tuple(labels_list),
+                "interface_ni_sq_m6": frozen_array(recomb_coeffs.ni_sq_m6[e_arr]),
+                "interface_n1_m3": frozen_array(recomb_coeffs.n1_m3[e_arr]),
+                "interface_p1_m3": frozen_array(recomb_coeffs.p1_m3[e_arr]),
+                "interface_S_n0_m_s": frozen_array(sn0_list),
+                "interface_S_p0_m_s": frozen_array(sp0_list),
+                "interface_k_Sn_m4_s": frozen_array(ksn_list),
+                "interface_k_Sp_m4_s": frozen_array(ksp_list),
+                "interface_threshold_m3": frozen_array(th_list),
+                "interface_scale_m3": frozen_array(sc_list),
+            }
+
+        vac_coupling = VacancyCouplingParameters1D(
+            node_count=n_count,
+            chem_node_count=m_count,
+            chem_node_indices=chem_indices,
+            **srh_kwargs,  # type: ignore[arg-type]
+            **mob_kwargs,  # type: ignore[arg-type]
+            **iface_kwargs,  # type: ignore[arg-type]
+        )
+
     if left_port.contact_corrosion_velocity_m_s > 0.0:
         manifest["left_boundary"]["corrosion_velocity"] = (
             left_port.contact_corrosion_velocity_m_s
@@ -1148,6 +1531,8 @@ def compile_iodine_device_1d(
         manifest["log_partition_vacancy_faces"] = log_part_vac.tolist()
         if kinetics.has_vacancy_reactions:
             manifest["frenkel_lattice_closure"] = kinetics.frenkel_lattice_closure
+        if vac_coupling is not None:
+            manifest["vacancy_coupling"] = vac_coupling.identity
     manifest_json = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(manifest_json.encode()).hexdigest()
 
@@ -1194,4 +1579,5 @@ def compile_iodine_device_1d(
             if vac_mode != "mobile" or vac_site_limit is None
             else frozen_array(vac_site_limit)
         ),
+        vacancy_coupling=vac_coupling,
     )

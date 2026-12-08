@@ -9,6 +9,7 @@ SolarLab's ``import-linter`` layer hierarchy.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import math
 from typing import Literal, get_args
@@ -173,6 +174,352 @@ class IodineState1D:
         return self.total_iodine_inventory_m2 - self.total_vacancy_inventory_m2
 
 
+VACANCY_COUPLING_SCHEMA = "solarlab.iodine_vacancy_coupling_1d.v1"
+
+
+def _smooth_excess(
+    cv_m3: NDArray[np.float64],
+    threshold_m3: NDArray[np.float64],
+    scale_m3: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Smooth non-negative excess ``softplus((c_V - c_th)/scale)*scale`` or linear ``c_V``."""
+    has_scale = scale_m3 > 0.0
+    safe_scale = np.where(has_scale, scale_m3, 1.0)
+    arg = np.where(has_scale, (cv_m3 - threshold_m3) / safe_scale, 0.0)
+    sp = np.logaddexp(0.0, arg) * safe_scale
+    return np.where(has_scale, sp, cv_m3)
+
+
+@dataclass(frozen=True, slots=True)
+class VacancyCouplingParameters1D:
+    """Immutable M3 local vacancy-to-electronic coupling coefficients on 1D grids.
+
+    Holds three optional, independently composable channels:
+    1. Bulk vacancy-coupled SRH lifetime shortening on ``chem`` nodes.
+    2. Matthiessen ionized-defect mobility scattering on ``nodes`` faces.
+    3. Local vacancy-driven heterointerface SRH velocity ``S_if(c_V|_if)``.
+    """
+
+    node_count: int
+    chem_node_count: int
+    chem_node_indices: NDArray[np.intp]
+    # Channel 1: Bulk vacancy-SRH on chem nodes
+    srh_r_n0_s_1: Vector | None = None
+    srh_r_p0_s_1: Vector | None = None
+    srh_ni_sq_m6: Vector | None = None
+    srh_n1_m3: Vector | None = None
+    srh_p1_m3: Vector | None = None
+    srh_rate_coeff_n_m3_s: Vector | None = None
+    srh_rate_coeff_p_m3_s: Vector | None = None
+    srh_threshold_m3: Vector | None = None
+    srh_scale_m3: Vector | None = None
+    # Channel 2: Matthiessen mobility scattering on electronic faces (N - 1)
+    mobility_alpha_e_faces_m3: Vector | None = None
+    mobility_alpha_h_faces_m3: Vector | None = None
+    # Channel 3: Heterointerface vacancy-SRH at shared chem/elec interface nodes
+    interface_elec_nodes: NDArray[np.intp] | None = None
+    interface_chem_nodes: NDArray[np.intp] | None = None
+    interface_labels: tuple[str, ...] = ()
+    interface_ni_sq_m6: Vector | None = None
+    interface_n1_m3: Vector | None = None
+    interface_p1_m3: Vector | None = None
+    interface_S_n0_m_s: Vector | None = None
+    interface_S_p0_m_s: Vector | None = None
+    interface_k_Sn_m4_s: Vector | None = None
+    interface_k_Sp_m4_s: Vector | None = None
+    interface_threshold_m3: Vector | None = None
+    interface_scale_m3: Vector | None = None
+
+    def __post_init__(self) -> None:
+        n_c = int(self.node_count)
+        m_c = int(self.chem_node_count)
+        if n_c < 2 or m_c < 2 or m_c > n_c:
+            raise ContractError("vacancy_coupling_invalid_grid_dimensions")
+        idx = integer_indices(self.chem_node_indices)
+        if (
+            idx.shape != (m_c,)
+            or np.any(np.diff(idx) != 1)
+            or idx[0] < 0
+            or idx[-1] >= n_c
+        ):
+            raise ContractError("vacancy_coupling_invalid_chem_indices")
+        idx_frozen: NDArray[np.intp] = np.frombuffer(idx.tobytes(), dtype=np.intp)
+        object.__setattr__(self, "node_count", n_c)
+        object.__setattr__(self, "chem_node_count", m_c)
+        object.__setattr__(self, "chem_node_indices", idx_frozen)
+
+        # Validate Channel 1 (Bulk SRH)
+        srh_names = (
+            "srh_r_n0_s_1",
+            "srh_r_p0_s_1",
+            "srh_ni_sq_m6",
+            "srh_n1_m3",
+            "srh_p1_m3",
+            "srh_rate_coeff_n_m3_s",
+            "srh_rate_coeff_p_m3_s",
+            "srh_threshold_m3",
+            "srh_scale_m3",
+        )
+        srh_present = [getattr(self, name) is not None for name in srh_names]
+        if any(srh_present):
+            if not all(srh_present):
+                raise ContractError("vacancy_srh_coupling_requires_all_arrays")
+            for name in srh_names:
+                vec = frozen_array(getattr(self, name))
+                if (
+                    vec.shape != (m_c,)
+                    or not np.all(np.isfinite(vec))
+                    or np.any(vec < 0.0)
+                ):
+                    raise ContractError(f"{name}_must_be_finite_nonnegative_chem_vector")
+                object.__setattr__(self, name, vec)
+            assert self.srh_threshold_m3 is not None and self.srh_scale_m3 is not None
+            if np.any((self.srh_threshold_m3 > 0.0) & (self.srh_scale_m3 <= 0.0)):
+                raise ContractError("vacancy_srh_threshold_requires_positive_scale")
+
+        # Validate Channel 2 (Matthiessen mobility scattering)
+        mob_present = (
+            self.mobility_alpha_e_faces_m3 is not None,
+            self.mobility_alpha_h_faces_m3 is not None,
+        )
+        if any(mob_present):
+            if not all(mob_present):
+                raise ContractError("vacancy_mobility_coupling_requires_both_carriers")
+            for name in ("mobility_alpha_e_faces_m3", "mobility_alpha_h_faces_m3"):
+                fvec = frozen_array(getattr(self, name))
+                if (
+                    fvec.shape != (n_c - 1,)
+                    or not np.all(np.isfinite(fvec))
+                    or np.any(fvec < 0.0)
+                ):
+                    raise ContractError(f"{name}_must_be_finite_nonnegative_face_vector")
+                object.__setattr__(self, name, fvec)
+            assert (
+                self.mobility_alpha_e_faces_m3 is not None
+                and self.mobility_alpha_h_faces_m3 is not None
+            )
+            active_f = (self.mobility_alpha_e_faces_m3 > 0.0) | (
+                self.mobility_alpha_h_faces_m3 > 0.0
+            )
+            c0 = int(idx_frozen[0])
+            c1 = int(idx_frozen[-1])
+            face_ids: NDArray[np.intp] = np.arange(n_c - 1, dtype=np.intp)
+            outside = active_f & ((face_ids < c0) | (face_ids >= c1))
+            if np.any(outside):
+                raise ContractError("vacancy_mobility_scatter_outside_chem_domain")
+
+        # Validate Channel 3 (Heterointerface vacancy-SRH)
+        iface_names = (
+            "interface_ni_sq_m6",
+            "interface_n1_m3",
+            "interface_p1_m3",
+            "interface_S_n0_m_s",
+            "interface_S_p0_m_s",
+            "interface_k_Sn_m4_s",
+            "interface_k_Sp_m4_s",
+            "interface_threshold_m3",
+            "interface_scale_m3",
+        )
+        iface_present = [
+            self.interface_elec_nodes is not None,
+            self.interface_chem_nodes is not None,
+            *(getattr(self, name) is not None for name in iface_names),
+        ]
+        if any(iface_present):
+            if not all(iface_present):
+                raise ContractError("vacancy_interface_srh_requires_all_arrays")
+            e_nodes = integer_indices(self.interface_elec_nodes)
+            c_nodes = integer_indices(self.interface_chem_nodes)
+            k_cnt = int(e_nodes.size)
+            if (
+                k_cnt < 1
+                or c_nodes.shape != (k_cnt,)
+                or len(set(e_nodes.tolist())) != k_cnt
+                or np.any(e_nodes < 0)
+                or np.any(e_nodes >= n_c)
+                or np.any(c_nodes < 0)
+                or np.any(c_nodes >= m_c)
+                or not np.array_equal(idx_frozen[c_nodes], e_nodes)
+            ):
+                raise ContractError("vacancy_interface_srh_invalid_interface_nodes")
+            object.__setattr__(
+                self,
+                "interface_elec_nodes",
+                np.frombuffer(e_nodes.tobytes(), dtype=np.intp),
+            )
+            object.__setattr__(
+                self,
+                "interface_chem_nodes",
+                np.frombuffer(c_nodes.tobytes(), dtype=np.intp),
+            )
+            labels = tuple(str(lbl) for lbl in self.interface_labels)
+            if len(labels) != k_cnt:
+                raise ContractError("vacancy_interface_srh_label_count_mismatch")
+            object.__setattr__(self, "interface_labels", labels)
+            for name in iface_names:
+                ivec = frozen_array(getattr(self, name))
+                if (
+                    ivec.shape != (k_cnt,)
+                    or not np.all(np.isfinite(ivec))
+                    or np.any(ivec < 0.0)
+                ):
+                    raise ContractError(f"{name}_must_be_finite_nonnegative_interface_vector")
+                object.__setattr__(self, name, ivec)
+            assert (
+                self.interface_threshold_m3 is not None
+                and self.interface_scale_m3 is not None
+            )
+            if np.any(
+                (self.interface_threshold_m3 > 0.0) & (self.interface_scale_m3 <= 0.0)
+            ):
+                raise ContractError("vacancy_interface_srh_threshold_requires_positive_scale")
+
+    @property
+    def has_bulk_srh(self) -> bool:
+        return (
+            self.srh_rate_coeff_n_m3_s is not None
+            and self.srh_rate_coeff_p_m3_s is not None
+            and bool(
+                np.any(self.srh_rate_coeff_n_m3_s > 0.0)
+                or np.any(self.srh_rate_coeff_p_m3_s > 0.0)
+            )
+        )
+
+    @property
+    def has_mobility_scatter(self) -> bool:
+        return (
+            self.mobility_alpha_e_faces_m3 is not None
+            and self.mobility_alpha_h_faces_m3 is not None
+            and bool(
+                np.any(self.mobility_alpha_e_faces_m3 > 0.0)
+                or np.any(self.mobility_alpha_h_faces_m3 > 0.0)
+            )
+        )
+
+    @property
+    def has_interface_srh(self) -> bool:
+        return self.interface_elec_nodes is not None and int(
+            self.interface_elec_nodes.size
+        ) > 0
+
+    @property
+    def has_any_coupling(self) -> bool:
+        return self.has_bulk_srh or self.has_mobility_scatter or self.has_interface_srh
+
+    @property
+    def identity(self) -> str:
+        digest = sha256(VACANCY_COUPLING_SCHEMA.encode())
+        digest.update(
+            json.dumps(
+                [self.node_count, self.chem_node_count, list(self.interface_labels)],
+                separators=(",", ":"),
+            ).encode()
+        )
+        digest.update(np.ascontiguousarray(self.chem_node_indices, dtype="<i8").tobytes())
+        for arr in (
+            self.srh_r_n0_s_1,
+            self.srh_r_p0_s_1,
+            self.srh_ni_sq_m6,
+            self.srh_n1_m3,
+            self.srh_p1_m3,
+            self.srh_rate_coeff_n_m3_s,
+            self.srh_rate_coeff_p_m3_s,
+            self.srh_threshold_m3,
+            self.srh_scale_m3,
+            self.mobility_alpha_e_faces_m3,
+            self.mobility_alpha_h_faces_m3,
+            self.interface_ni_sq_m6,
+            self.interface_n1_m3,
+            self.interface_p1_m3,
+            self.interface_S_n0_m_s,
+            self.interface_S_p0_m_s,
+            self.interface_k_Sn_m4_s,
+            self.interface_k_Sp_m4_s,
+            self.interface_threshold_m3,
+            self.interface_scale_m3,
+        ):
+            if arr is None:
+                digest.update(b"N")
+            else:
+                digest.update(b"F")
+                digest.update(np.ascontiguousarray(arr, dtype="<f8").tobytes())
+        for iarr in (self.interface_elec_nodes, self.interface_chem_nodes):
+            if iarr is None:
+                digest.update(b"N")
+            else:
+                digest.update(b"I")
+                digest.update(np.ascontiguousarray(iarr, dtype="<i8").tobytes())
+        return digest.hexdigest()
+
+    def effective_bulk_srh_lifetimes_s(
+        self, c_vacancy_m3: ArrayLike
+    ) -> tuple[Vector, Vector]:
+        """Return effective bulk SRH lifetimes ``(tau_n_eff, tau_p_eff)`` [s] on ``chem``."""
+        if not self.has_bulk_srh:
+            raise ContractError("bulk_vacancy_srh_coupling_not_active")
+        assert (
+            self.srh_r_n0_s_1 is not None
+            and self.srh_r_p0_s_1 is not None
+            and self.srh_rate_coeff_n_m3_s is not None
+            and self.srh_rate_coeff_p_m3_s is not None
+            and self.srh_threshold_m3 is not None
+            and self.srh_scale_m3 is not None
+        )
+        cv = np.asarray(c_vacancy_m3, dtype=np.float64)
+        excess = _smooth_excess(cv, self.srh_threshold_m3, self.srh_scale_m3)
+        rn = self.srh_r_n0_s_1 + self.srh_rate_coeff_n_m3_s * excess
+        rp = self.srh_r_p0_s_1 + self.srh_rate_coeff_p_m3_s * excess
+        with np.errstate(divide="ignore"):
+            tau_n = np.where(rn > 0.0, 1.0 / rn, np.inf)
+            tau_p = np.where(rp > 0.0, 1.0 / rp, np.inf)
+        return frozen_array(tau_n), frozen_array(tau_p)
+
+    def mobility_retention_factors(
+        self, c_minus_m3: ArrayLike, c_vacancy_m3: ArrayLike
+    ) -> tuple[Vector, Vector]:
+        """Return Matthiessen face retention ``(lambda_e, lambda_h)`` on all ``N - 1`` faces."""
+        n_f = self.node_count - 1
+        if not self.has_mobility_scatter:
+            ones = frozen_array(np.ones(n_f, dtype=np.float64))
+            return ones, ones
+        assert (
+            self.mobility_alpha_e_faces_m3 is not None
+            and self.mobility_alpha_h_faces_m3 is not None
+        )
+        cm = np.asarray(c_minus_m3, dtype=np.float64)
+        cv = np.asarray(c_vacancy_m3, dtype=np.float64)
+        c_sum = cm + cv
+        c_face: NDArray[np.float64] = np.zeros(n_f, dtype=np.float64)
+        c0 = int(self.chem_node_indices[0])
+        c_face[c0 : c0 + self.chem_node_count - 1] = 0.5 * (c_sum[:-1] + c_sum[1:])
+        lam_e = 1.0 / (1.0 + self.mobility_alpha_e_faces_m3 * c_face)
+        lam_h = 1.0 / (1.0 + self.mobility_alpha_h_faces_m3 * c_face)
+        return frozen_array(lam_e), frozen_array(lam_h)
+
+    def effective_interface_velocities_m_s(
+        self, c_vacancy_m3: ArrayLike
+    ) -> tuple[Vector, Vector]:
+        """Return effective interface recombination velocities ``(S_n, S_p)`` [m/s]."""
+        if not self.has_interface_srh:
+            raise ContractError("interface_vacancy_srh_coupling_not_active")
+        assert (
+            self.interface_chem_nodes is not None
+            and self.interface_S_n0_m_s is not None
+            and self.interface_S_p0_m_s is not None
+            and self.interface_k_Sn_m4_s is not None
+            and self.interface_k_Sp_m4_s is not None
+            and self.interface_threshold_m3 is not None
+            and self.interface_scale_m3 is not None
+        )
+        cv_if = np.asarray(c_vacancy_m3, dtype=np.float64)[self.interface_chem_nodes]
+        excess = _smooth_excess(
+            cv_if, self.interface_threshold_m3, self.interface_scale_m3
+        )
+        s_n = self.interface_S_n0_m_s + self.interface_k_Sn_m4_s * excess
+        s_p = self.interface_S_p0_m_s + self.interface_k_Sp_m4_s * excess
+        return frozen_array(s_n), frozen_array(s_p)
+
+
 @dataclass(frozen=True)
 class CompiledIodineDevice1D:
     """Immutable compiled 1D device with coupled ``I^- / I^0 / I_2`` chemistry."""
@@ -211,6 +558,7 @@ class CompiledIodineDevice1D:
     vacancy_diffusivity_faces_m2_s: Vector | None = None
     log_partition_vacancy_faces: Vector | None = None
     vacancy_site_limit_m3: Vector | None = None
+    vacancy_coupling: VacancyCouplingParameters1D | None = None
     capabilities: tuple[str, ...] = field(
         default=(
             "classical_1d_electronic_component",
@@ -355,6 +703,15 @@ class CompiledIodineDevice1D:
             raise ContractError("static_vacancy_mode_forbids_mobile_vacancy_fields")
         if self.kinetics.has_vacancy_reactions and self.vacancy_mode != "mobile":
             raise ContractError("dynamic_vacancy_generation_requires_mobile_vacancy_mode")
+        if self.vacancy_coupling is not None:
+            if self.vacancy_mode != "mobile":
+                raise ContractError("vacancy_coupling_requires_mobile_vacancy_mode")
+            if (
+                self.vacancy_coupling.node_count != n_count
+                or self.vacancy_coupling.chem_node_count != m_count
+                or not np.array_equal(self.vacancy_coupling.chem_node_indices, idx_frozen)
+            ):
+                raise ContractError("vacancy_coupling_grid_mismatch")
 
     @property
     def has_mobile_vacancy(self) -> bool:
@@ -363,6 +720,38 @@ class CompiledIodineDevice1D:
     @property
     def has_dynamic_vacancy_generation(self) -> bool:
         return self.has_mobile_vacancy and self.kinetics.has_vacancy_reactions
+
+    @property
+    def has_vacancy_coupling(self) -> bool:
+        return (
+            self.has_mobile_vacancy
+            and self.vacancy_coupling is not None
+            and self.vacancy_coupling.has_any_coupling
+        )
+
+    @property
+    def has_vacancy_srh_coupling(self) -> bool:
+        return (
+            self.has_mobile_vacancy
+            and self.vacancy_coupling is not None
+            and self.vacancy_coupling.has_bulk_srh
+        )
+
+    @property
+    def has_vacancy_mobility_coupling(self) -> bool:
+        return (
+            self.has_mobile_vacancy
+            and self.vacancy_coupling is not None
+            and self.vacancy_coupling.has_mobility_scatter
+        )
+
+    @property
+    def has_vacancy_interface_srh_coupling(self) -> bool:
+        return (
+            self.has_mobile_vacancy
+            and self.vacancy_coupling is not None
+            and self.vacancy_coupling.has_interface_srh
+        )
 
     @property
     def chem_block_names(self) -> tuple[str, ...]:
