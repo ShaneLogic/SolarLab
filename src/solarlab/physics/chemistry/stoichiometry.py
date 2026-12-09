@@ -18,11 +18,15 @@ from solarlab.contracts import ContractError
 
 __all__ = [
     "CANONICAL_IODINE_NETWORK",
+    "CANONICAL_IODINE_VACANCY_NETWORK",
     "IODINE_REACTIONS",
     "IODINE_SPECIES",
+    "IODINE_VACANCY_REACTIONS",
+    "IODINE_VACANCY_SPECIES",
     "STOICHIOMETRY_SCHEMA",
     "StoichiometricNetwork",
     "canonical_iodine_network",
+    "canonical_iodine_vacancy_network",
 ]
 
 STOICHIOMETRY_SCHEMA = "solarlab.iodine_stoichiometry.v1"
@@ -36,6 +40,24 @@ IODINE_SPECIES: tuple[str, ...] = (
 )
 IODINE_REACTIONS: tuple[str, ...] = ("R_a", "R_b", "R_c", "R_d", "R_e")
 
+IODINE_VACANCY_SPECIES: tuple[str, ...] = (
+    "electron",
+    "hole",
+    "iodide",
+    "iodine_atom",
+    "iodine_molecule",
+    "iodide_vacancy",
+)
+IODINE_VACANCY_REACTIONS: tuple[str, ...] = (
+    "R_a",
+    "R_b",
+    "R_c",
+    "R_d",
+    "R_e",
+    "R_f",
+    "R_g",
+)
+
 
 def _frozen_int_array(values: ArrayLike, *, ndim: int, name: str) -> NDArray[np.int64]:
     raw = np.asarray(values)
@@ -48,13 +70,20 @@ def _frozen_int_array(values: ArrayLike, *, ndim: int, name: str) -> NDArray[np.
 
 @dataclass(frozen=True, slots=True)
 class StoichiometricNetwork:
-    """Immutable stoichiometric network enforcing charge and atom conservation."""
+    """Immutable stoichiometric network enforcing charge and stoichiometric invariants.
+
+    ``iodine_atom_counts`` may contain signed entries (for example ``-1`` for an
+    iodide vacancy ``V_I^+`` representing a missing lattice iodine atom) so net
+    stoichiometry ``a_net^T @ nu == 0`` is verified uniformly alongside charge
+    neutrality ``z^T @ nu == 0`` and any additional ``invariant_vectors``.
+    """
 
     species_ids: tuple[str, ...]
     reaction_ids: tuple[str, ...]
     nu: NDArray[np.int64]
     charge_numbers: NDArray[np.int64]
     iodine_atom_counts: NDArray[np.int64]
+    invariant_vectors: tuple[NDArray[np.int64], ...] = ()
 
     def __post_init__(self) -> None:
         species = tuple(str(item) for item in self.species_ids)
@@ -74,23 +103,34 @@ class StoichiometricNetwork:
             raise ContractError("stoichiometric_matrix_shape_mismatch")
         if charges.shape != (len(species),) or atoms.shape != (len(species),):
             raise ContractError("conservation_vector_shape_mismatch")
-        if np.any(atoms < 0):
-            raise ContractError("iodine_atom_counts_must_be_nonnegative")
+        if np.all(atoms == 0):
+            raise ContractError("iodine_atom_counts_must_be_nonzero")
         charge_defect = charges @ nu
         if not np.all(charge_defect == 0):
             raise ContractError("stoichiometric_charge_conservation_violated")
         atom_defect = atoms @ nu
         if not np.all(atom_defect == 0):
             raise ContractError("stoichiometric_iodine_conservation_violated")
+        frozen_invariants: list[NDArray[np.int64]] = []
+        for idx, raw_inv in enumerate(self.invariant_vectors):
+            inv = _frozen_int_array(
+                raw_inv, ndim=1, name=f"invariant_vectors[{idx}]"
+            )
+            if inv.shape != (len(species),):
+                raise ContractError("conservation_vector_shape_mismatch")
+            if not np.all((inv @ nu) == 0):
+                raise ContractError("stoichiometric_invariant_conservation_violated")
+            frozen_invariants.append(inv)
         object.__setattr__(self, "species_ids", species)
         object.__setattr__(self, "reaction_ids", reactions)
         object.__setattr__(self, "nu", nu)
         object.__setattr__(self, "charge_numbers", charges)
         object.__setattr__(self, "iodine_atom_counts", atoms)
+        object.__setattr__(self, "invariant_vectors", tuple(frozen_invariants))
 
     @property
     def identity(self) -> str:
-        payload = [
+        payload: list[object] = [
             STOICHIOMETRY_SCHEMA,
             list(self.species_ids),
             list(self.reaction_ids),
@@ -98,6 +138,8 @@ class StoichiometricNetwork:
             self.charge_numbers.tolist(),
             self.iodine_atom_counts.tolist(),
         ]
+        if self.invariant_vectors:
+            payload.append([vec.tolist() for vec in self.invariant_vectors])
         return sha256(
             json.dumps(payload, separators=(",", ":")).encode()
         ).hexdigest()
@@ -141,4 +183,42 @@ def canonical_iodine_network() -> StoichiometricNetwork:
     )
 
 
+def canonical_iodine_vacancy_network() -> StoichiometricNetwork:
+    """Return the 6-species, 7-reaction iodine + dynamic vacancy (M2) network.
+
+    Extends :func:`canonical_iodine_network` with ``iodide_vacancy`` (``V_I^+``,
+    charge ``+1``, signed lattice-iodine stoichiometry ``-1``) and channels:
+      * ``R_f``: ``I_I^x <-> V_I^+ + I_i^-`` (Frenkel pair generation/annihilation)
+      * ``R_g``: ``I_I^x + h^+ <-> V_I^+ + I^0`` (hole oxidation of lattice iodine)
+
+    Enforces exact microscopic charge neutrality ``z^T @ nu == 0`` and signed
+    net-stoichiometry conservation ``a_net^T @ nu == 0`` with
+    ``a_net = [0, 0, 1, 1, 2, -1]``.
+    """
+    nu = np.array(
+        [
+            [0, 0, -1, 0, -2, 0, 0],    # electron (n)
+            [-1, 1, 0, 0, 0, 0, -1],    # hole (p)
+            [-1, 1, 1, 0, 2, 1, 0],     # iodide (c_-)
+            [1, -1, -1, -2, 0, 0, 1],   # iodine_atom (c_0)
+            [0, 0, 0, 1, -1, 0, 0],     # iodine_molecule (c_2)
+            [0, 0, 0, 0, 0, 1, 1],      # iodide_vacancy (c_V)
+        ],
+        dtype=np.int64,
+    )
+    charges = np.array([-1, 1, -1, 0, 0, 1], dtype=np.int64)
+    net_stoichiometry = np.array([0, 0, 1, 1, 2, -1], dtype=np.int64)
+    return StoichiometricNetwork(
+        species_ids=IODINE_VACANCY_SPECIES,
+        reaction_ids=IODINE_VACANCY_REACTIONS,
+        nu=nu,
+        charge_numbers=charges,
+        iodine_atom_counts=net_stoichiometry,
+        invariant_vectors=(charges, net_stoichiometry),
+    )
+
+
 CANONICAL_IODINE_NETWORK: StoichiometricNetwork = canonical_iodine_network()
+CANONICAL_IODINE_VACANCY_NETWORK: StoichiometricNetwork = (
+    canonical_iodine_vacancy_network()
+)

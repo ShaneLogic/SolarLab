@@ -51,6 +51,22 @@ from solarlab.equations.assembly.classical_1d import (
     PotentialContacts,
     populate_interface_fields,
 )
+from solarlab.equations.assembly.iodine_vacancy_terms import (
+    IODIDE_VACANCY,
+    VACANCY_INTERFACE_PORT,
+    VACANCY_MASS_FIELD,
+    IodineNetStoichiometryTerm,
+    IodineVacancyChemReactionTerm,
+    IodineVacancyHoleReactionTerm,
+    IodineVacancyInventoryTerm,
+    IodineVacancyProfileTerm,
+    IodineVacancySpaceChargeTerm,
+    IodineVacancyStorageTerm,
+    IodineVacancyTransportTerm,
+    VacancyCoupledCarrierTransportTerm,
+    VacancyCoupledInterfaceRecombinationTerm,
+    VacancyCoupledSRHTerm,
+)
 from solarlab.equations.assembly.layout import (
     Block,
     ConstraintRows,
@@ -84,6 +100,9 @@ from solarlab.equations.iodine_1d import (
 from solarlab.physics.chemistry import (
     evaluate_iodine_kinetics,
     species_sg_face_flux,
+)
+from solarlab.physics.chemistry.iodine_kinetics import (
+    evaluate_vacancy_generation_channels,
 )
 from solarlab.physics.contacts.exchange import CarrierExchangeChannel
 from solarlab.physics.electrostatics import contact_displacement
@@ -200,6 +219,24 @@ class IodineFields:
             "rxn:sources": rxn.sources_m3_s,
             "rxn:dsources": rxn.dsources_dstate,
         }
+        if device.has_mobile_vacancy:
+            try:
+                cv, mv = device.vacancy_density_and_tangent(u)
+            except (ValueError, FloatingPointError, ContractError):
+                return FieldValues({}, False)
+            fields[IODIDE_VACANCY] = cv
+            fields[VACANCY_MASS_FIELD] = mv
+            if device.has_dynamic_vacancy_generation:
+                try:
+                    vac_rxn = evaluate_vacancy_generation_channels(
+                        n[idx], p[idx], cm, c0, cv, device.kinetics, derivatives=True
+                    )
+                except (ValueError, FloatingPointError, ContractError):
+                    return FieldValues({}, False)
+                assert vac_rxn.dsources_dstate is not None
+                fields["vac_rxn:rates"] = vac_rxn.rates_m3_s
+                fields["vac_rxn:sources"] = vac_rxn.sources_m3_s
+                fields["vac_rxn:dsources"] = vac_rxn.dsources_dstate
         component = device.electronic_component
         if component.interface_model is not None:
             ok = populate_interface_fields(
@@ -234,6 +271,8 @@ class IodineSpaceChargeTerm:
         n = state.field("electron_density_m3")
         p = state.field("hole_density_m3")
         cm = state.field(IODIDE)
+        # In mobile-vacancy mode, +q c_V is supplied composably by
+        # IodineVacancySpaceChargeTerm (iodine_vacancy_terms.py).
         rho = self.device.charge_ledger(n, p, cm).space_charge_C_m3()
         if not derivatives:
             return {POTENTIAL: LocalValue(rho)}
@@ -820,6 +859,103 @@ class SingleSpeciesInventoryTerm:
         }
 
 
+def _build_m3_vacancy_coupling_terms(
+    device: CompiledIodineDevice1D,
+    base_transport: CarrierTransport,
+    *,
+    frozen_chemistry: bool = False,
+) -> tuple[
+    CarrierTransport | VacancyCoupledCarrierTransportTerm,
+    list[Term],
+]:
+    """Instantiate composable M3 vacancy-to-electronic Terms from compiled arrays."""
+    vc = device.vacancy_coupling
+    if vc is None or not device.has_vacancy_coupling:
+        return base_transport, []
+    comp = device.electronic_component
+    extra_terms: list[Term] = []
+    transport: CarrierTransport | VacancyCoupledCarrierTransportTerm = base_transport
+    if vc.has_mobility_scatter:
+        assert (
+            vc.mobility_alpha_e_faces_m3 is not None
+            and vc.mobility_alpha_h_faces_m3 is not None
+        )
+        transport = VacancyCoupledCarrierTransportTerm(
+            base_transport=base_transport,
+            node_count=comp.node_count,
+            chem_node_indices=device.chem_node_indices,
+            alpha_e_faces_m3=vc.mobility_alpha_e_faces_m3,
+            alpha_h_faces_m3=vc.mobility_alpha_h_faces_m3,
+            binding_identity=vc.identity,
+            frozen_chemistry=frozen_chemistry,
+        )
+    if vc.has_bulk_srh:
+        assert (
+            vc.srh_r_n0_s_1 is not None
+            and vc.srh_r_p0_s_1 is not None
+            and vc.srh_ni_sq_m6 is not None
+            and vc.srh_n1_m3 is not None
+            and vc.srh_p1_m3 is not None
+            and vc.srh_rate_coeff_n_m3_s is not None
+            and vc.srh_rate_coeff_p_m3_s is not None
+            and vc.srh_threshold_m3 is not None
+            and vc.srh_scale_m3 is not None
+        )
+        extra_terms.append(
+            VacancyCoupledSRHTerm(
+                node_count=comp.node_count,
+                chem_node_indices=device.chem_node_indices,
+                r_n0_s_1=vc.srh_r_n0_s_1,
+                r_p0_s_1=vc.srh_r_p0_s_1,
+                ni_sq_m6=vc.srh_ni_sq_m6,
+                n1_m3=vc.srh_n1_m3,
+                p1_m3=vc.srh_p1_m3,
+                rate_coeff_n_m3_s=vc.srh_rate_coeff_n_m3_s,
+                rate_coeff_p_m3_s=vc.srh_rate_coeff_p_m3_s,
+                threshold_m3=vc.srh_threshold_m3,
+                scale_m3=vc.srh_scale_m3,
+                thermal_voltage_V=comp.thermal_voltage_V,
+                binding_identity=vc.identity,
+                frozen_chemistry=frozen_chemistry,
+            )
+        )
+    if vc.has_interface_srh:
+        assert (
+            vc.interface_elec_nodes is not None
+            and vc.interface_chem_nodes is not None
+            and vc.interface_ni_sq_m6 is not None
+            and vc.interface_n1_m3 is not None
+            and vc.interface_p1_m3 is not None
+            and vc.interface_S_n0_m_s is not None
+            and vc.interface_S_p0_m_s is not None
+            and vc.interface_k_Sn_m4_s is not None
+            and vc.interface_k_Sp_m4_s is not None
+            and vc.interface_threshold_m3 is not None
+            and vc.interface_scale_m3 is not None
+        )
+        for carrier_block in (ELECTRON, HOLE):
+            extra_terms.append(
+                VacancyCoupledInterfaceRecombinationTerm(
+                    block=carrier_block,
+                    interface_elec_nodes=vc.interface_elec_nodes,
+                    interface_chem_nodes=vc.interface_chem_nodes,
+                    ni_sq_m6=vc.interface_ni_sq_m6,
+                    n1_m3=vc.interface_n1_m3,
+                    p1_m3=vc.interface_p1_m3,
+                    S_n0_m_s=vc.interface_S_n0_m_s,
+                    S_p0_m_s=vc.interface_S_p0_m_s,
+                    k_Sn_m4_s=vc.interface_k_Sn_m4_s,
+                    k_Sp_m4_s=vc.interface_k_Sp_m4_s,
+                    threshold_m3=vc.interface_threshold_m3,
+                    scale_m3=vc.interface_scale_m3,
+                    thermal_voltage_V=comp.thermal_voltage_V,
+                    binding_identity=vc.identity,
+                    frozen_chemistry=frozen_chemistry,
+                )
+            )
+    return transport, extra_terms
+
+
 def _build_layout_and_terms(
     device: CompiledIodineDevice1D,
     *,
@@ -829,10 +965,10 @@ def _build_layout_and_terms(
     SystemLayout,
     Mesh,
     list[Term],
-    CarrierTransport,
+    CarrierTransport | VacancyCoupledCarrierTransportTerm,
     BulkRecombination,
     dict[tuple[str, str], CarrierExchange],
-    dict[str, IodineTransportTerm],
+    dict[str, IodineTransportTerm | IodineVacancyTransportTerm],
 ]:
     comp = device.electronic_component
     n_count = comp.node_count
@@ -860,7 +996,38 @@ def _build_layout_and_terms(
                 "open-boundary iodine escape or irreversible surface immobilization "
                 "has no non-trivial closed steady inventory; use transient solving"
             )
-        if device.is_unreactive_limit:
+        if device.has_dynamic_vacancy_generation:
+            assert (
+                device.vacancy_diffusivity_faces_m2_s is not None
+                and device.kinetics.k_f_s_1 is not None
+                and device.kinetics.k_minus_f_m3_s is not None
+                and device.kinetics.k_g_m3_s is not None
+                and device.kinetics.k_minus_g_m3_s is not None
+            )
+            dv = device.vacancy_diffusivity_faces_m2_s
+            node_has_dv: NDArray[np.bool_] = np.zeros(m_count, dtype=bool)
+            node_has_dv[:-1] |= dv > 0.0
+            node_has_dv[1:] |= dv > 0.0
+            node_has_rxn = (
+                (device.kinetics.k_f_s_1 > 0.0)
+                | (device.kinetics.k_minus_f_m3_s > 0.0)
+                | (device.kinetics.k_g_m3_s > 0.0)
+                | (device.kinetics.k_minus_g_m3_s > 0.0)
+            )
+            if np.any(~(node_has_dv | node_has_rxn)):
+                raise CapabilityError(
+                    "dynamic vacancy steady solve requires every chemical node to "
+                    "have positive vacancy diffusivity or active vacancy kinetics"
+                )
+            constraints.append(
+                ConstraintRows(
+                    IODIDE,
+                    (inventory_node,),
+                    "chem.net_stoichiometry_inventory",
+                    INVENTORY_UNIT,
+                )
+            )
+        elif device.is_unreactive_limit:
             for sp in IODINE_BLOCKS:
                 constraints.append(
                     ConstraintRows(
@@ -876,6 +1043,31 @@ def _build_layout_and_terms(
                     INVENTORY_UNIT,
                 )
             )
+        if device.has_mobile_vacancy and not device.has_dynamic_vacancy_generation:
+            assert device.vacancy_diffusivity_faces_m2_s is not None
+            if np.all(device.vacancy_diffusivity_faces_m2_s == 0.0):
+                constraints.append(
+                    ConstraintRows(
+                        IODIDE_VACANCY,
+                        tuple(range(m_count)),
+                        "chem.profile.iodide_vacancy",
+                        DENSITY_UNIT,
+                    )
+                )
+            elif np.any(device.vacancy_diffusivity_faces_m2_s <= 0.0):
+                raise CapabilityError(
+                    "mobile vacancy steady solve requires either all-zero or "
+                    "connected strictly positive vacancy diffusivity"
+                )
+            else:
+                constraints.append(
+                    ConstraintRows(
+                        IODIDE_VACANCY,
+                        (inventory_node,),
+                        "chem.inventory.iodide_vacancy",
+                        INVENTORY_UNIT,
+                    )
+                )
 
     node_sets = (
         NodeSet(NODES, n_count),
@@ -886,14 +1078,17 @@ def _build_layout_and_terms(
             parent_indices=tuple(int(i) for i in device.chem_node_indices),
         ),
     )
-    blocks = (
+    block_list = [
         Block(POTENTIAL, NODES, VOLT, DISPLACEMENT_UNIT),
         Block(ELECTRON, NODES, ONE, FLUX_UNIT),
         Block(HOLE, NODES, ONE, FLUX_UNIT),
         Block(IODIDE, CHEM_NODES, ONE, FLUX_UNIT),
         Block(IODINE_ATOM, CHEM_NODES, ONE, FLUX_UNIT),
         Block(IODINE_MOLECULE, CHEM_NODES, ONE, FLUX_UNIT),
-    )
+    ]
+    if device.has_mobile_vacancy:
+        block_list.append(Block(IODIDE_VACANCY, CHEM_NODES, ONE, FLUX_UNIT))
+    blocks = tuple(block_list)
     layout = SystemLayout(node_sets, blocks, tuple(constraints))
 
     # Mesh supports & boundary ports
@@ -913,6 +1108,15 @@ def _build_layout_and_terms(
     if comp.interface_model is not None:
         interior = tuple(range(1, n_count - 1))
         elec_ports.append(Port("interfaces", interior, -1, np.ones(len(interior)), ONE))
+    if device.has_vacancy_interface_srh_coupling:
+        assert (
+            device.vacancy_coupling is not None
+            and device.vacancy_coupling.interface_elec_nodes is not None
+        )
+        if_nodes = tuple(int(i) for i in device.vacancy_coupling.interface_elec_nodes)
+        elec_ports.append(
+            Port(VACANCY_INTERFACE_PORT, if_nodes, 1, np.ones(len(if_nodes)), ONE)
+        )
     for bspec in (device.left_boundary, device.right_boundary):
         elec_ports.append(
             Port(
@@ -950,9 +1154,12 @@ def _build_layout_and_terms(
         )
     )
 
-    carrier_transport = CarrierTransport(comp)
+    base_carrier_transport = CarrierTransport(comp)
+    carrier_transport, m3_terms = _build_m3_vacancy_coupling_terms(
+        device, base_carrier_transport, frozen_chemistry=False
+    )
     recombination = BulkRecombination(comp)
-    chem_transports: dict[str, IodineTransportTerm] = {
+    chem_transports: dict[str, IodineTransportTerm | IodineVacancyTransportTerm] = {
         IODIDE: IodineTransportTerm(device, IODIDE),
         IODINE_ATOM: IodineTransportTerm(device, IODINE_ATOM),
         IODINE_MOLECULE: IodineTransportTerm(device, IODINE_MOLECULE),
@@ -965,6 +1172,7 @@ def _build_layout_and_terms(
         carrier_transport,
         CarrierGeneration(comp),
         recombination,
+        *m3_terms,
         CarrierStorage(comp),
         IodineCarrierReactionTerm(device),
         IodineSpeciesStorageTerm(device),
@@ -973,6 +1181,54 @@ def _build_layout_and_terms(
         chem_transports[IODINE_MOLECULE],
         IodineSpeciesReactionTerm(device),
     ]
+    if device.has_mobile_vacancy:
+        assert (
+            device.vacancy_map is not None
+            and device.vacancy_diffusivity_faces_m2_s is not None
+            and device.log_partition_vacancy_faces is not None
+        )
+        vac_transport = IodineVacancyTransportTerm(
+            chem_node_indices=device.chem_node_indices,
+            face_widths_m=frozen_array(np.diff(device.chem_geometry.nodes_m)),
+            diffusivity_faces_m2_s=device.vacancy_diffusivity_faces_m2_s,
+            log_partition_faces=device.log_partition_vacancy_faces,
+            thermal_voltage_V=comp.thermal_voltage_V,
+            binding_identity=device.identity,
+            site_limit_m3=device.vacancy_site_limit_m3,
+            steric_diffusion_only=device.steric_diffusion_only,
+        )
+        chem_transports[IODIDE_VACANCY] = vac_transport
+        terms.extend(
+            (
+                IodineVacancySpaceChargeTerm(
+                    node_count=n_count,
+                    chem_node_indices=device.chem_node_indices,
+                    binding_identity=device.identity,
+                ),
+                IodineVacancyStorageTerm(
+                    vacancy_map=device.vacancy_map,
+                    binding_identity=device.identity,
+                ),
+                vac_transport,
+            )
+        )
+        if device.has_dynamic_vacancy_generation:
+            terms.append(
+                IodineVacancyChemReactionTerm(
+                    chem_node_indices=device.chem_node_indices,
+                    thermal_voltage_V=comp.thermal_voltage_V,
+                    binding_identity=device.identity,
+                )
+            )
+            if device.kinetics.has_hole_vacancy_generation:
+                terms.append(
+                    IodineVacancyHoleReactionTerm(
+                        node_count=n_count,
+                        chem_node_indices=device.chem_node_indices,
+                        thermal_voltage_V=comp.thermal_voltage_V,
+                        binding_identity=device.identity,
+                    )
+                )
     if comp.interface_model is not None:
         if comp.interface_model.has_sheet_charge:
             terms.append(InterfaceGaussPort(comp))
@@ -1017,12 +1273,50 @@ def _build_layout_and_terms(
                 )
 
     if constrained_steady:
-        if device.is_unreactive_limit:
+        if device.has_dynamic_vacancy_generation:
+            assert device.vacancy_map is not None
+            u_ref = device.initial_chem_coordinates()
+            m = device.chem_node_count
+            ref_net = (
+                device.iodide_map.density_m3(u_ref[:m])
+                + device.atom_map.density_m3(u_ref[m : 2 * m])
+                + 2.0 * device.mol_map.density_m3(u_ref[2 * m : 3 * m])
+                - device.vacancy_map.density_m3(u_ref[3 * m : 4 * m])
+            )
+            terms.append(
+                IodineNetStoichiometryTerm(
+                    reference_net_stoichiometry_m3=ref_net,
+                    binding_identity=device.identity,
+                )
+            )
+        elif device.is_unreactive_limit:
             terms.append(SingleSpeciesInventoryTerm(device, IODIDE))
             terms.append(SingleSpeciesInventoryTerm(device, IODINE_ATOM))
             terms.append(SingleSpeciesInventoryTerm(device, IODINE_MOLECULE))
         else:
             terms.append(TotalIodineInventoryTerm(device))
+        if device.has_mobile_vacancy and not device.has_dynamic_vacancy_generation:
+            assert (
+                device.vacancy_map is not None
+                and device.vacancy_diffusivity_faces_m2_s is not None
+            )
+            u_ref = device.initial_chem_coordinates()
+            m = device.chem_node_count
+            cv_ref = device.vacancy_map.density_m3(u_ref[3 * m : 4 * m])
+            if np.all(device.vacancy_diffusivity_faces_m2_s == 0.0):
+                terms.append(
+                    IodineVacancyProfileTerm(
+                        reference_vacancy_m3=cv_ref,
+                        binding_identity=device.identity,
+                    )
+                )
+            else:
+                terms.append(
+                    IodineVacancyInventoryTerm(
+                        reference_vacancy_m3=cv_ref,
+                        binding_identity=device.identity,
+                    )
+                )
 
     return (
         layout,
@@ -1043,10 +1337,14 @@ class IodineSystem:
     constrained_steady: bool = False
     inventory_node: int = 0
     assembler: Assembler = field(init=False, repr=False)
-    carrier_transport: CarrierTransport = field(init=False, repr=False)
+    carrier_transport: CarrierTransport | VacancyCoupledCarrierTransportTerm = field(
+        init=False, repr=False
+    )
     recombination: BulkRecombination = field(init=False, repr=False)
     exchanges: Mapping[tuple[str, str], CarrierExchange] = field(init=False, repr=False)
-    chem_transports: Mapping[str, IodineTransportTerm] = field(init=False, repr=False)
+    chem_transports: Mapping[str, IodineTransportTerm | IodineVacancyTransportTerm] = (
+        field(init=False, repr=False)
+    )
 
     def __post_init__(self) -> None:
         (
@@ -1091,6 +1389,196 @@ def iodine_system(
         constrained_steady=constrained_steady,
         inventory_node=inventory_node,
     )
+
+
+@dataclass(frozen=True)
+class IodineFrozenElectronicSystem:
+    """Bound electronic-only ``Assembler`` sharing M3 vacancy couplings at frozen ``u_chem``."""
+
+    device: CompiledIodineDevice1D
+    assembler: Assembler = field(init=False, repr=False)
+    carrier_transport: CarrierTransport | VacancyCoupledCarrierTransportTerm = field(
+        init=False, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        dev = self.device
+        comp = dev.electronic_component
+        n_count = comp.node_count
+        m_count = dev.chem_node_count
+        constraints: list[ConstraintRows] = [
+            ConstraintRows(POTENTIAL, (0, n_count - 1), "potential.contacts", VOLT)
+        ]
+        for block, carrier, _ in CARRIERS:
+            fixed_nodes = tuple(
+                node
+                for side, node in (("left", 0), ("right", n_count - 1))
+                if comp.channel(carrier, side).kind == "fixed_reservoir"
+            )
+            if fixed_nodes:
+                constraints.append(
+                    ConstraintRows(block, fixed_nodes, block + ".reservoirs", ONE)
+                )
+        node_sets = (
+            NodeSet(NODES, n_count),
+            NodeSet(
+                CHEM_NODES,
+                m_count,
+                parent=NODES,
+                parent_indices=tuple(int(i) for i in dev.chem_node_indices),
+            ),
+        )
+        block_list = [
+            Block(POTENTIAL, NODES, VOLT, DISPLACEMENT_UNIT),
+            Block(ELECTRON, NODES, ONE, FLUX_UNIT),
+            Block(HOLE, NODES, ONE, FLUX_UNIT),
+            Block(IODIDE, CHEM_NODES, ONE, FLUX_UNIT),
+            Block(IODINE_ATOM, CHEM_NODES, ONE, FLUX_UNIT),
+            Block(IODINE_MOLECULE, CHEM_NODES, ONE, FLUX_UNIT),
+        ]
+        if dev.has_mobile_vacancy:
+            block_list.append(Block(IODIDE_VACANCY, CHEM_NODES, ONE, FLUX_UNIT))
+        layout = SystemLayout(node_sets, tuple(block_list), tuple(constraints))
+
+        elec_geom = comp.geometry.to_contract_geometry(
+            cell_support=NODES, face_support=NODES + ".faces"
+        )
+        elec_ports = [
+            Port(
+                face.id,
+                (face.node,),
+                face.outward_normal,
+                np.array([face.area_m2]),
+                ONE,
+            )
+            for face in comp.geometry.ports
+        ]
+        if comp.interface_model is not None:
+            interior = tuple(range(1, n_count - 1))
+            elec_ports.append(
+                Port("interfaces", interior, -1, np.ones(len(interior)), ONE)
+            )
+        if dev.has_vacancy_interface_srh_coupling:
+            assert (
+                dev.vacancy_coupling is not None
+                and dev.vacancy_coupling.interface_elec_nodes is not None
+            )
+            if_nodes = tuple(int(i) for i in dev.vacancy_coupling.interface_elec_nodes)
+            elec_ports.append(
+                Port(VACANCY_INTERFACE_PORT, if_nodes, 1, np.ones(len(if_nodes)), ONE)
+            )
+        chem_geom = dev.chem_geometry.to_contract_geometry(
+            cell_support=CHEM_NODES, face_support=CHEM_NODES + ".faces"
+        )
+        mesh = Mesh(
+            (
+                SupportGeometry(NODES, elec_geom, tuple(elec_ports)),
+                SupportGeometry(CHEM_NODES, chem_geom, ()),
+            )
+        )
+
+        carrier_transport, m3_terms = _build_m3_vacancy_coupling_terms(
+            dev, CarrierTransport(comp), frozen_chemistry=True
+        )
+        terms: list[Term] = [
+            GaussDisplacement(comp),
+            IodineSpaceChargeTerm(dev),
+            PotentialContacts(comp),
+            carrier_transport,
+            CarrierGeneration(comp),
+            BulkRecombination(comp),
+            *m3_terms,
+        ]
+        if dev.has_mobile_vacancy:
+            terms.append(
+                IodineVacancySpaceChargeTerm(
+                    node_count=n_count,
+                    chem_node_indices=dev.chem_node_indices,
+                    binding_identity=dev.identity,
+                )
+            )
+        if comp.interface_model is not None:
+            if comp.interface_model.has_sheet_charge:
+                terms.append(InterfaceGaussPort(comp))
+            if comp.interface_model.has_carrier_port:
+                terms.append(InterfaceCarrierPort(comp, ELECTRON))
+                terms.append(InterfaceCarrierPort(comp, HOLE))
+        for block, carrier, _ in CARRIERS:
+            fixed: list[int] = []
+            for side, node in (("left", 0), ("right", n_count - 1)):
+                channel = comp.channel(carrier, side)
+                if channel.kind == "fixed_reservoir":
+                    fixed.append(node)
+                else:
+                    terms.append(CarrierExchange(comp, block, channel, node))
+            if fixed:
+                terms.append(CarrierReservoirs(comp, block, tuple(fixed)))
+
+        assembler = Assembler(layout, mesh, IodineFields(dev), terms)
+        object.__setattr__(self, "assembler", assembler)
+        object.__setattr__(self, "carrier_transport", carrier_transport)
+
+    def evaluate_electronic(
+        self,
+        u_elec: ArrayLike,
+        u_chem: ArrayLike,
+        *,
+        voltage_V: float,
+        generation_scale: float,
+        derivatives: bool,
+    ) -> tuple[Vector, csc_matrix | None]:
+        n_elec = 3 * self.device.node_count
+        u_full = np.concatenate(
+            (
+                np.asarray(u_elec, dtype=np.float64),
+                np.asarray(u_chem, dtype=np.float64),
+            )
+        )
+        ev = self.assembler.evaluate(
+            u_full,
+            OperatingInputs(voltage_V=voltage_V, generation_scale=generation_scale),
+            derivatives=derivatives,
+            storage=False,
+        )
+        if not ev.admissible or not np.all(np.isfinite(ev.F[:n_elec])):
+            raise FloatingPointError("frozen-chemistry electronic residual outside domain")
+        f_elec = frozen_array(ev.F[:n_elec])
+        if not derivatives:
+            return f_elec, None
+        assert ev.J is not None
+        j_elec = ev.J[:n_elec, :n_elec].tocsc()
+        if not np.all(np.isfinite(j_elec.data)):
+            raise FloatingPointError("frozen-chemistry electronic Jacobian outside domain")
+        return f_elec, j_elec
+
+    def electronic_current_density_A_m2(
+        self,
+        u_full: ArrayLike,
+        *,
+        voltage_V: float,
+        generation_scale: float,
+    ) -> float:
+        ev_state = self.assembler.state(
+            u_full,
+            OperatingInputs(voltage_V=voltage_V, generation_scale=generation_scale),
+        )
+        if ev_state is None:
+            raise FloatingPointError("inadmissible state in frozen electronic current")
+        cf = self.carrier_transport.fluxes(ev_state)
+        j_faces = Q * (cf.hole.flux - cf.electron.flux)
+        dx = np.diff(self.device.electronic_component.nodes_m)
+        return float(math.fsum((dx * j_faces).tolist()) / math.fsum(dx.tolist()))
+
+
+def frozen_chemistry_electronic_system(
+    device: CompiledIodineDevice1D,
+) -> IodineFrozenElectronicSystem:
+    """Build reusable frozen-chemistry electronic assembler with M3 couplings."""
+    if not isinstance(device, CompiledIodineDevice1D):
+        raise TypeError(
+            "frozen_chemistry_electronic_system requires a CompiledIodineDevice1D"
+        )
+    return IodineFrozenElectronicSystem(device=device)
 
 
 @dataclass(frozen=True)
@@ -1211,7 +1699,7 @@ class AssembledIodine1DProblem:
                 self.binding.chem_transports[sp]
                 .flux_evaluation(ev_state, derivatives=False)[0]
             )
-            for sp in IODINE_BLOCKS
+            for sp in self.device.chem_block_names
         }
 
     def boundary_rates_m2_s(self, u: Vector) -> dict[str, float]:
@@ -1263,15 +1751,18 @@ class AssembledIodine1DProblem:
         }
 
     def face_conduction_current_A_m2(self, u: Vector) -> Vector:
-        """Total particle conduction current ``J_n + J_p + J_I-`` on every face."""
+        """Total particle conduction current ``J_n + J_p + J_I- (+ J_V)`` on every face."""
         cf = self.carrier_fluxes(u)
         j_face = Q * (cf.hole.flux - cf.electron.flux)
-        j_iodide_chem = -Q * self.species_fluxes_m2_s(u)[IODIDE]
+        sp_fluxes = self.species_fluxes_m2_s(u)
+        j_ion_chem = -Q * sp_fluxes[IODIDE]
+        if self.device.has_mobile_vacancy:
+            j_ion_chem = j_ion_chem + Q * sp_fluxes[IODIDE_VACANCY]
         if self.device.chem_node_count == self.device.node_count:
-            return frozen_array(j_face + j_iodide_chem)
+            return frozen_array(j_face + j_ion_chem)
         start = int(self.device.chem_node_indices[0])
         full = j_face.copy()
-        full[start : start + j_iodide_chem.size] += j_iodide_chem
+        full[start : start + j_ion_chem.size] += j_ion_chem
         return frozen_array(full)
 
     def steady_current_density_A_m2(self, u: Vector) -> float:
@@ -1285,7 +1776,12 @@ class AssembledIodine1DProblem:
         phi, n, p, cm, _, _, _, _, _ = self.device.fields_and_tangents(
             u, voltage_V=self.voltage_V
         )
-        rho = self.device.charge_ledger(n, p, cm).space_charge_C_m3()
+        cv = (
+            self.device.vacancy_density_and_tangent(u)[0]
+            if self.device.has_mobile_vacancy
+            else None
+        )
+        rho = self.device.charge_ledger(n, p, cm, c_vacancy_m3=cv).space_charge_C_m3()
         comp = self.device.electronic_component
         d_left, d_right = contact_displacement(
             comp.poisson.face_displacement(phi),

@@ -102,8 +102,8 @@ jobs:
 
   packages:
     runs-on: ubuntu-24.04
-    # Package/refactor checks run about 8 min plus 1.5 min runtime pools.
-    timeout-minutes: 25
+    # Package/refactor checks plus 1D/2D iodine-vacancy integration suites (headroom for variable 2-vCPU runners).
+    timeout-minutes: 50
     defaults:
       run:
         working-directory: .
