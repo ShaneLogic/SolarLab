@@ -19,6 +19,7 @@ from solarlab.device.inputs import DeviceInput
 from solarlab.experiments.external_circuit import ExternalCircuitProtocol
 from solarlab.experiments.iodine import (
     IODINE_MPPT_SCHEMA,
+    IodineAgingError,
     IodineExternalCircuitContext,
     IodineMPPTProtocol,
     default_aging_bdf_options,
@@ -92,6 +93,11 @@ def test_mppt_protocol_validation_refuses_invalid_inputs() -> None:
             cycle_duration_s=10.0,
             external_circuit=ExternalCircuitProtocol(series_resistance_ohm_m2=1.0e-4),
             external_circuit_law=lambda _ctx: ExternalCircuitProtocol(),
+        )
+    with pytest.raises(ContractError):
+        IodineMPPTProtocol(
+            cycle_duration_s=10.0,
+            generation_law="not_callable",  # type: ignore[arg-type]
         )
 
 
@@ -319,4 +325,90 @@ def test_mppt_multihour_local_time_stepping_avoids_ulp_underflow() -> None:
     assert res.step_ledger[0].start_s == pytest.approx(0.0)
     assert res.step_ledger[-1].end_s == pytest.approx(40000.0)
     assert res.max_relative_conservation_error <= 1.0e-5
+
+
+def test_mppt_state_coupled_generation_law_parity_and_bleaching() -> None:
+    """State-coupled generation_law composes cleanly across MPPT, probes, and digests."""
+    device = _make_open_absorber_device()
+    v_grid = tuple(float(v) for v in np.linspace(0.0, 1.32, 13))
+    bdf_opts = replace(default_aging_bdf_options(), wall_s=180.0)
+    probe = IodineProbeSpec(mode="frozen_chemistry_jv", voltages_V=v_grid, generation_scale=1.0)
+    rs = ExternalCircuitProtocol(series_resistance_ohm_m2=2.0e-4)
+
+    # 1. Protocol digest differentiates generation_law while unity law matches baseline
+    proto_base = IodineMPPTProtocol(
+        cycle_duration_s=15.0,
+        n_cycles=2,
+        mppt_update_interval_s=15.0,
+        coarse_grid_points=9,
+        v_min_V=0.0,
+        v_max_V=1.32,
+        max_step_s=10.0,
+        probe=probe,
+        external_circuit=rs,
+        bdf_options=bdf_opts,
+    )
+    proto_unity = replace(
+        proto_base,
+        generation_law=lambda _ctx: 1.0,
+        generation_law_id="unity_retention_v1",
+    )
+    assert proto_unity.sha256 != proto_base.sha256
+
+    res_base = run_iodine_mppt_protocol(device, proto_base)
+    res_unity = run_iodine_mppt_protocol(device, proto_unity)
+    assert res_base.completed and res_unity.completed
+    assert res_unity.mppt_points[-1].power_W_m2 == pytest.approx(
+        res_base.mppt_points[-1].power_W_m2, rel=1.0e-12
+    )
+    assert res_unity.checkpoints[-1].generation_scale == pytest.approx(1.0)
+
+    # 2. State-coupled iodine-loss bleaching law lowers G_eff, J_sc, and PCE consistently
+    def bleaching_law(ctx: IodineExternalCircuitContext) -> float:
+        return max(0.2, 1.0 - 25.0 * max(ctx.fractional_iodine_loss, 0.0))
+
+    proto_bleach = replace(
+        proto_base,
+        generation_law=bleaching_law,
+        generation_law_id="linear_bleaching_v1",
+    )
+    res_bleach = run_iodine_mppt_protocol(device, proto_bleach)
+    assert res_bleach.completed is True
+    assert res_bleach.scientific_qualification is False
+    assert res_bleach.max_relative_conservation_error <= 1.0e-9
+
+    # At t = 0 (zero loss), bleaching law agrees with baseline
+    assert res_bleach.mppt_points[0].generation_scale == pytest.approx(1.0)
+    assert res_bleach.checkpoints[0].generation_scale == pytest.approx(1.0)
+    # By cycle 2, positive iodine escape lowers G_eff and checkpoint J_sc & PCE
+    g_end = res_bleach.checkpoints[-1].generation_scale
+    assert 0.2 <= g_end < 1.0
+    assert res_bleach.mppt_points[-1].generation_scale == pytest.approx(g_end)
+    jsc_base = res_base.checkpoints[-1].external_frozen_jv.branch.metrics.short_circuit_current_A_m2
+    jsc_bleach = res_bleach.checkpoints[-1].external_frozen_jv.branch.metrics.short_circuit_current_A_m2
+    assert jsc_base is not None and jsc_bleach is not None
+    assert jsc_bleach < jsc_base
+    assert res_bleach.mppt_points[-1].power_W_m2 < res_base.mppt_points[-1].power_W_m2
+
+    # 3. Multiplicative composition with generation_fn (dark interval stays strictly dark)
+    proto_dark = replace(
+        proto_bleach,
+        n_cycles=1,
+        generation_fn=lambda _t: 0.0,
+        probe=IodineProbeSpec(mode="none"),
+    )
+    res_dark = run_iodine_mppt_protocol(device, proto_dark)
+    assert all(pt.generation_scale == 0.0 for pt in res_dark.mppt_points)
+    assert all(pt.efficiency == 0.0 for pt in res_dark.mppt_points)
+
+    # 4. Invalid generation_law return values fail loudly
+    proto_bad = replace(
+        proto_base,
+        n_cycles=1,
+        generation_law=lambda _ctx: -0.1,
+        probe=IodineProbeSpec(mode="none"),
+    )
+    with pytest.raises(IodineAgingError):
+        run_iodine_mppt_protocol(device, proto_bad)
+
 
