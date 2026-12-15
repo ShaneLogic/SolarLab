@@ -13,6 +13,7 @@ readback. Every output explicitly retains ``scientific_qualification = False``.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from solarlab.device.compile_iodine_1d import (
 from solarlab.device.defaults import DefaultCatalog
 from solarlab.device.inputs import DeviceInput
 from solarlab.device.resolved import PreparedDevice
+from solarlab.experiments.iodine import default_aging_bdf_options
 from solarlab.experiments.iodine_aging import (
     IodineAgingProtocol,
     IodineProbeSpec,
@@ -187,6 +189,7 @@ def run_comparison(output_dir: Path) -> dict[str, object]:
             voltages_V=tuple(float(v) for v in np.linspace(0.0, 1.32, 16)),
             generation_scale=1.0,
         ),
+        bdf_options=replace(default_aging_bdf_options(), wall_s=180.0),
     )
 
     closed_chem = bitton_tessler_2023_table_s1_chemistry(

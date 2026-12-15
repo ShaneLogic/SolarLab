@@ -343,6 +343,7 @@ def test_bitton_tessler_steady_and_transient_bdf_conservation_and_fig_s2_trends(
         relative_tolerance=1.0e-3,
         absolute_tolerance=1.0e11,
         max_steps=600,
+        wall_s=180.0,
     )
     bdf_res, ledger = solve_iodine_bdf_transient(
         device,

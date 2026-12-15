@@ -103,7 +103,7 @@ jobs:
   packages:
     runs-on: ubuntu-24.04
     # Package/refactor checks plus 1D/2D iodine-vacancy integration suites (headroom for variable 2-vCPU runners).
-    timeout-minutes: 50
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: .

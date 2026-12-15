@@ -90,6 +90,7 @@ class IodineExternalCircuitContext:
 
 
 ExternalCircuitLaw = Callable[[IodineExternalCircuitContext], ExternalCircuitProtocol]
+GenerationScaleLaw = Callable[[IodineExternalCircuitContext], float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +131,7 @@ class IodineMPPTCheckpoint:
     external_frozen_jv: ExternalCircuitSteadyResult | None = None
     external_dynamic_jv: ExternalCircuitJVResult | None = None
     diagnostics: IodineCarrierTransportDiagnostics | None = None
+    generation_scale: float = 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +143,8 @@ class IodineMPPTProtocol:
     mppt_update_interval_s: float | None = None
     generation_scale: float = 1.0
     generation_fn: Callable[[float], float] | None = None
+    generation_law: GenerationScaleLaw | None = None
+    generation_law_id: str | None = None
     dark_voltage_V: float = 0.0
     v_min_V: float = 0.0
     v_max_V: float = 1.35
@@ -211,6 +215,8 @@ class IodineMPPTProtocol:
             raise ContractError("external_circuit_law_must_be_callable")
         if self.generation_fn is not None and not callable(self.generation_fn):
             raise ContractError("generation_fn_must_be_callable")
+        if self.generation_law is not None and not callable(self.generation_law):
+            raise ContractError("generation_law_must_be_callable")
 
     @property
     def total_duration_s(self) -> float:
@@ -266,6 +272,19 @@ class IodineMPPTProtocol:
                 "incident_power_W_m2": self.probe.incident_power_W_m2,
             },
         }
+        if self.generation_law is not None:
+            doc["generation_law"] = {
+                "kind": "law",
+                "law_id": (
+                    self.generation_law_id
+                    if self.generation_law_id is not None
+                    else getattr(
+                        self.generation_law,
+                        "__qualname__",
+                        type(self.generation_law).__qualname__,
+                    )
+                ),
+            }
         if self.collect_diagnostics:
             doc["collect_diagnostics"] = True
         encoded = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -523,6 +542,28 @@ def find_frozen_chemistry_mpp(
     return v_j, v_t, j_d, j_t, p_w, eff
 
 
+def _build_inventory_context(
+    *,
+    time_s: float,
+    cycle_index: int,
+    state: IodineState1D,
+    tracker: IodineConservationTracker,
+) -> IodineExternalCircuitContext:
+    return IodineExternalCircuitContext(
+        time_s=time_s,
+        cycle_index=cycle_index,
+        reference_iodine_inventory_m2=tracker.reference_iodine_inventory_m2,
+        in_device_iodine_m2=state.total_iodine_inventory_m2,
+        cumulative_escaped_iodine_atoms_m2=(
+            tracker.cumulative_escaped_iodine_atoms_m2
+        ),
+        cumulative_immobilized_iodine_atoms_m2=(
+            tracker.cumulative_immobilized_iodine_atoms_m2
+        ),
+        fractional_iodine_loss=tracker.fractional_iodine_loss,
+    )
+
+
 def _resolve_external_circuit(
     protocol: IodineMPPTProtocol,
     *,
@@ -534,18 +575,11 @@ def _resolve_external_circuit(
     if protocol.external_circuit is not None:
         return protocol.external_circuit
     if protocol.external_circuit_law is not None:
-        ctx = IodineExternalCircuitContext(
+        ctx = _build_inventory_context(
             time_s=time_s,
             cycle_index=cycle_index,
-            reference_iodine_inventory_m2=tracker.reference_iodine_inventory_m2,
-            in_device_iodine_m2=state.total_iodine_inventory_m2,
-            cumulative_escaped_iodine_atoms_m2=(
-                tracker.cumulative_escaped_iodine_atoms_m2
-            ),
-            cumulative_immobilized_iodine_atoms_m2=(
-                tracker.cumulative_immobilized_iodine_atoms_m2
-            ),
-            fractional_iodine_loss=tracker.fractional_iodine_loss,
+            state=state,
+            tracker=tracker,
         )
         circuit = protocol.external_circuit_law(ctx)
         if not isinstance(circuit, ExternalCircuitProtocol):
@@ -554,6 +588,31 @@ def _resolve_external_circuit(
             )
         return circuit
     return _ZERO_CIRCUIT
+
+
+def _resolve_generation_retention(
+    protocol: IodineMPPTProtocol,
+    *,
+    time_s: float,
+    cycle_index: int,
+    state: IodineState1D,
+    tracker: IodineConservationTracker,
+) -> float:
+    """Return multiplicative state-coupled optical generation retention factor."""
+    if protocol.generation_law is None:
+        return 1.0
+    ctx = _build_inventory_context(
+        time_s=time_s,
+        cycle_index=cycle_index,
+        state=state,
+        tracker=tracker,
+    )
+    val = float(protocol.generation_law(ctx))
+    if not math.isfinite(val) or val < 0.0:
+        raise IodineAgingError(
+            f"generation_law returned invalid value {val!r} at t={time_s:.6g} s"
+        )
+    return val
 
 
 def _has_external_parasitics(circuit: ExternalCircuitProtocol) -> bool:
@@ -604,10 +663,12 @@ def _evaluate_mppt_checkpoint(
     stage_name: str,
     cons_res: float,
     tracker: IodineConservationTracker,
+    generation_retention: float = 1.0,
     diagnostics_generation_scale: float = 0.0,
     binding: IodineSystem | None = None,
 ) -> tuple[IodineMPPTCheckpoint, Vector | None]:
     probe = protocol.probe
+    probe_generation_scale = probe.generation_scale * generation_retention
     frozen_jv: FrozenChemistryJVProbeResult | None = None
     dynamic_jv: DynamicJVScanProbeResult | None = None
     ext_frozen: ExternalCircuitSteadyResult | None = None
@@ -619,7 +680,7 @@ def _evaluate_mppt_checkpoint(
             device,
             state,
             probe.voltages_V,
-            generation_scale=probe.generation_scale,
+            generation_scale=probe_generation_scale,
             incident_power_W_m2=probe.incident_power_W_m2,
         )
         if _has_external_parasitics(circuit):
@@ -635,7 +696,7 @@ def _evaluate_mppt_checkpoint(
             state,
             probe.voltages_V,
             scan_rate_V_s=probe.scan_rate_V_s,
-            generation_scale=probe.generation_scale,
+            generation_scale=probe_generation_scale,
             incident_power_W_m2=probe.incident_power_W_m2,
             bdf_options=protocol.bdf_options,
         )
@@ -685,6 +746,7 @@ def _evaluate_mppt_checkpoint(
         external_frozen_jv=ext_frozen,
         external_dynamic_jv=ext_dynamic,
         diagnostics=diag_res,
+        generation_scale=generation_retention,
     )
     return ckpt, propagated_u
 
@@ -710,6 +772,9 @@ def run_iodine_mppt_protocol(
     circuit_0 = _resolve_external_circuit(
         protocol, time_s=0.0, cycle_index=0, state=state_curr, tracker=tracker
     )
+    g_ret_0 = _resolve_generation_retention(
+        protocol, time_s=0.0, cycle_index=0, state=state_curr, tracker=tracker
+    )
     ckpt_0, prop_u0 = _evaluate_mppt_checkpoint(
         device,
         state_curr,
@@ -720,6 +785,7 @@ def run_iodine_mppt_protocol(
         stage_name="initial",
         cons_res=0.0,
         tracker=tracker,
+        generation_retention=g_ret_0,
         diagnostics_generation_scale=0.0,
         binding=binding,
     )
@@ -740,7 +806,14 @@ def run_iodine_mppt_protocol(
 
         g_last = 0.0
         for sub_a, sub_b in sub_intervals:
-            g_k = _eval_generation(protocol, sub_a)
+            g_ret_k = _resolve_generation_retention(
+                protocol,
+                time_s=sub_a,
+                cycle_index=cycle_idx,
+                state=state_curr,
+                tracker=tracker,
+            )
+            g_k = _eval_generation(protocol, sub_a) * g_ret_k
             g_last = g_k
             circuit_k = _resolve_external_circuit(
                 protocol,
@@ -816,6 +889,13 @@ def run_iodine_mppt_protocol(
             state=state_curr,
             tracker=tracker,
         )
+        g_ret_end = _resolve_generation_retention(
+            protocol,
+            time_s=t_cyc_end,
+            cycle_index=cycle_idx + 1,
+            state=state_curr,
+            tracker=tracker,
+        )
         ckpt_end, prop_u = _evaluate_mppt_checkpoint(
             device,
             state_curr,
@@ -826,6 +906,7 @@ def run_iodine_mppt_protocol(
             stage_name=stage_name,
             cons_res=cons_res,
             tracker=tracker,
+            generation_retention=g_ret_end,
             diagnostics_generation_scale=g_last,
             binding=binding,
         )
@@ -836,7 +917,14 @@ def run_iodine_mppt_protocol(
 
     # Record closing MPPT operating point at total_duration_s
     t_final = protocol.total_duration_s
-    g_final = _eval_generation(protocol, t_final)
+    g_ret_final = _resolve_generation_retention(
+        protocol,
+        time_s=t_final,
+        cycle_index=protocol.n_cycles,
+        state=state_curr,
+        tracker=tracker,
+    )
+    g_final = _eval_generation(protocol, t_final) * g_ret_final
     circuit_final = _resolve_external_circuit(
         protocol,
         time_s=t_final,
