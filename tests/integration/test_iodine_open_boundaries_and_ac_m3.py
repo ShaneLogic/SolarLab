@@ -62,6 +62,7 @@ def test_open_i2_escape_vs_closed_dark_recovery_and_steady_refusal() -> None:
         relative_tolerance=1.0e-3,
         absolute_tolerance=1.0e11,
         max_steps=300,
+        wall_s=180.0,
     )
     bdf_rec_opts = BDFOptions(
         initial_step_s=1.0e-6,
@@ -70,6 +71,7 @@ def test_open_i2_escape_vs_closed_dark_recovery_and_steady_refusal() -> None:
         relative_tolerance=1.0e-3,
         absolute_tolerance=1.0e11,
         max_steps=300,
+        wall_s=180.0,
     )
 
     # 1. Closed device: 60 s light stress (0.9 V, 1 Sun) -> 200 s dark recovery (0 V)
@@ -162,6 +164,7 @@ def test_charge_conserving_contact_oxidation_modes_and_contract_refusals() -> No
         relative_tolerance=1.0e-3,
         absolute_tolerance=1.0e11,
         max_steps=200,
+        wall_s=180.0,
     )
 
     # Mode A: hole_oxidation_to_I0 conserves in-device iodine AND Maxwell current!

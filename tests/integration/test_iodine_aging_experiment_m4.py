@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from solarlab.device.compile_iodine_1d import (
     bitton_tessler_2023_table_s1_chemistry,
     compile_iodine_device_1d,
 )
+from solarlab.experiments.iodine import default_aging_bdf_options
 from solarlab.experiments.iodine_aging import (
     IodineAgingProtocol,
     IodineProbeSpec,
@@ -60,6 +62,7 @@ def test_multi_stage_aging_both_probes_bundle_and_run_store(tmp_path: Path) -> N
             scan_rate_V_s=2.0,
             generation_scale=1.0,
         ),
+        bdf_options=replace(default_aging_bdf_options(), wall_s=180.0),
     )
 
     result = run_iodine_aging_protocol(device, protocol)
