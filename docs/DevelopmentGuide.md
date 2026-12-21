@@ -132,6 +132,28 @@ Pair `mppt_main` with the dynamic `checkpoints` from the same protocol.
 interval. Its existing definition and the reported `t80_mppt_hours` are
 preserved. Run without `--quick` to collect dynamic scans.
 
+For a custom coupling, supply the generation and external circuit laws to
+the existing `IodineMPPTProtocol`. Give each law an ID that includes its
+version and parameter values. Export the solved terminal observables directly
+from that same protocol with the following helper.
+
+```python
+from scripts.benchmarks.iodine_experimental_aging_repro import serialize_aging_result
+from solarlab.experiments.iodine import run_iodine_mppt_protocol
+
+result = run_iodine_mppt_protocol(device, protocol)
+payload = serialize_aging_result(result, protocol)
+```
+
+The helper checks completion, the protocol fingerprint, the checkpoint
+count and the final MPPT time. It reads the actual terminal voltage, current
+and power, applied generation scale, series resistance and optional shunt
+resistance. Both resistances use Ω cm². An open shunt has value `None`.
+On `mppt_main`, `g_eff` is the operating generation scale. At a checkpoint,
+`g_eff` retains its legacy meaning of the state-dependent retention factor.
+Multiply that factor by `protocol.probe.generation_scale` to obtain the
+applied scan scale. Export reads the solution and never calls either law again.
+
 Pass one measured trajectory as a mapping of three time-ordered row lists.
 All times are in hours. The current density is positive for delivered power.
 

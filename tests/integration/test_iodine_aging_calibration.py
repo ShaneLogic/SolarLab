@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from types import SimpleNamespace
 from typing import Any, cast
@@ -18,11 +19,18 @@ from scripts.benchmarks.iodine_experimental_aging_repro import (
     _htl_interface_specs,
     _probe_metrics,
     compile_recipe_device,
+    serialize_aging_result,
 )
 from solarlab.contracts import ContractError
 from solarlab.device.compile_iodine_1d import IodineInterfaceVacancySRHSpec
 from solarlab.experiments.external_circuit import ExternalCircuitProtocol
-from solarlab.experiments.iodine import IodineMPPTCheckpoint
+from solarlab.experiments.iodine import (
+    IodineMPPTCheckpoint,
+    IodineMPPTPoint,
+    IodineMPPTProtocol,
+    IodineMPPTResult,
+    IodineProbeSpec,
+)
 
 
 def test_old_interface_defaults_and_explicit_zero_are_identical() -> None:
@@ -286,3 +294,98 @@ def test_zero_parasitics_preserves_native_scan_directions() -> None:
     )
     _, rev, fwd, hi = _probe_metrics(cast(IodineMPPTCheckpoint, ck), dynamic=True)
     assert [rev["jsc_mA_cm2"], fwd["jsc_mA_cm2"], hi] == [12.0, 11.5, None]
+
+
+def test_export_one_custom_protocol_and_reject_wrong_or_short_results() -> None:
+    # The completed result contains the actual operating conditions. Serializing
+    # it must never evaluate a callback or infer current from efficiency.
+    def forbidden(_: object) -> float:
+        raise AssertionError("generation callback re-run during export")
+
+    circuit = ExternalCircuitProtocol(
+        series_resistance_ohm_m2=0.0005, shunt_resistance_ohm_m2=0.04
+    )
+    proto = IodineMPPTProtocol(
+        cycle_duration_s=3600.0,
+        external_circuit=circuit,
+        generation_law=forbidden,
+        generation_law_id="synthetic-law",
+        probe=IodineProbeSpec(mode="dynamic_jv_scan"),
+    )
+    values = SimpleNamespace(
+        open_circuit_voltage_V=1.0,
+        short_circuit_current_A_m2=120.0,
+        fill_factor=0.75,
+        efficiency=0.09,
+    )
+    scan = SimpleNamespace(metrics_rev=values, metrics_fwd=values, hysteresis_index=0.0)
+    ck = IodineMPPTCheckpoint(
+        time_s=0.0,
+        cycle_index=0,
+        stage_name="start",
+        external_circuit=circuit,
+        state=cast(Any, SimpleNamespace(total_vacancy_inventory_m2=2.0)),
+        in_device_iodine_m2=2.0,
+        cumulative_escaped_iodine_atoms_m2=0.0,
+        cumulative_immobilized_iodine_atoms_m2=0.0,
+        conservation_residual_m2=0.0,
+        external_dynamic_jv=cast(Any, scan),
+    )
+    point = IodineMPPTPoint(
+        time_s=0.0,
+        cycle_index=0,
+        generation_scale=1.0,
+        junction_voltage_V=0.85,
+        terminal_voltage_V=0.8,
+        device_current_A_m2=121.25,
+        terminal_current_A_m2=100.0,
+        power_W_m2=80.0,
+        efficiency=0.08,
+        series_resistance_ohm_m2=circuit.series_resistance_ohm_m2,
+        shunt_resistance_ohm_m2=circuit.shunt_resistance_ohm_m2,
+        in_device_iodine_m2=2.0,
+        cumulative_escaped_iodine_atoms_m2=0.0,
+        cumulative_immobilized_iodine_atoms_m2=0.0,
+    )
+    result = IodineMPPTResult(
+        device_sha256="synthetic",
+        protocol_sha256=proto.sha256,
+        completed=True,
+        mppt_points=(
+            point,
+            replace(point, time_s=3600.0, cycle_index=1, generation_scale=0.9),
+        ),
+        checkpoints=(
+            ck,
+            replace(ck, time_s=3600.0, cycle_index=1, generation_scale=0.9),
+        ),
+        step_ledger=(),
+        max_relative_conservation_error=0.0,
+        wall_s=0.0,
+        reference_iodine_inventory_m2=2.0,
+    )
+    output = serialize_aging_result(result, proto)
+    assert output["scientific_qualification"] is False
+    assert output["probe_mode"] == "dynamic_jv_scan"
+    assert output["protocol_sha256"] == proto.sha256
+    assert output["checkpoints"][1]["rev"]["ff_pct"] == 75.0
+    for row in (output["mppt_main"][1], output["checkpoints"][1]):
+        assert row["g_eff"] == 0.9 and row["t_h"] == 1.0
+        assert (row["rs_ohm_cm2"], row["rsh_ohm_cm2"]) == (5.0, 400.0)
+    m = output["mppt_main"][1]
+    assert [m["v_term_V"], m["j_term_mA_cm2"], m["power_W_m2"]] == [0.8, 10.0, 80.0]
+    assert "mppt_merged" not in output
+    with pytest.raises(ValueError, match="fingerprint"):
+        serialize_aging_result(
+            result, replace(proto, generation_law_id="different-law")
+        )
+    with pytest.raises(ValueError, match="complete MPPT"):
+        serialize_aging_result(replace(result, completed=False), proto)
+    with pytest.raises(ValueError, match="checkpoints"):
+        serialize_aging_result(replace(result, checkpoints=(ck,)), proto)
+    with pytest.raises(ValueError, match="duration"):
+        serialize_aging_result(replace(result, mppt_points=(point,)), proto)
+    with pytest.raises(ValueError, match="inventory"):
+        serialize_aging_result(
+            replace(result, reference_iodine_inventory_m2=0.0), proto
+        )
