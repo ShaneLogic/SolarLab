@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -15,10 +16,13 @@ from scripts.benchmarks.iodine_aging_calibration import (
 )
 from scripts.benchmarks.iodine_experimental_aging_repro import (
     _htl_interface_specs,
+    _probe_metrics,
     compile_recipe_device,
 )
 from solarlab.contracts import ContractError
 from solarlab.device.compile_iodine_1d import IodineInterfaceVacancySRHSpec
+from solarlab.experiments.external_circuit import ExternalCircuitProtocol
+from solarlab.experiments.iodine import IodineMPPTCheckpoint
 
 
 def test_old_interface_defaults_and_explicit_zero_are_identical() -> None:
@@ -122,6 +126,7 @@ SCALES = AgingScales(0.1, 2.0, 0.05, 1.0, 5.0)
 
 def _sample() -> tuple[dict[str, Any], dict[str, Any]]:
     check = dict(voc_V=0.95, jsc_mA_cm2=17.0, ff_pct=75.0)
+    other = dict(voc_V=0.85, jsc_mA_cm2=15.0, ff_pct=65.0)
     observed = dict(voc_V=0.90, jsc_mA_cm2=16.0, ff=0.70, valid=True)
     sim = dict(
         probe_mode="both",
@@ -130,7 +135,7 @@ def _sample() -> tuple[dict[str, Any], dict[str, Any]]:
         ],
         mppt_merged=[],
         checkpoints=[
-            dict(t_h=t, rev=check.copy(), fwd=check.copy()) for t in (0.0, 2.0)
+            dict(t_h=t, rev=check.copy(), fwd=other.copy()) for t in (0.0, 2.0)
         ],
     )
     obs = dict(
@@ -150,7 +155,7 @@ def test_five_equal_weights_and_mask_only_one_direction() -> None:
     expected = [1 / math.sqrt(15)] * 6 + [
         1 / math.sqrt(20),
         1 / math.sqrt(20),
-        1 / math.sqrt(10),
+        -1 / math.sqrt(10),
     ] * 3
     np.testing.assert_allclose(result, expected, atol=1.0e-14)
     assert np.linalg.norm(result) == pytest.approx(1.0)
@@ -189,6 +194,15 @@ def test_no_held_out_values_or_derived_power_in_objective() -> None:
     np.testing.assert_array_equal(
         joint_aging_residuals(sim, obs, SCALES, through_h=1.0), before
     )
+    # A common voltage shift preserves the two residuals but changes the
+    # difference of V*J because simulation and measurement currents differ.
+    for row in sim["mppt_main"]:
+        row["v_term_V"] += 0.2
+    for row in obs["mppt_hourly"]:
+        row["vmp_V"] += 0.2
+    after = joint_aging_residuals(sim, obs, SCALES, through_h=1.0)
+    assert after.size == 2 * 2 + 2 * 3
+    np.testing.assert_allclose(after, before, atol=1e-14, rtol=0)
 
 
 @pytest.mark.parametrize("scale", [0.0, -1.0, math.nan, math.inf])
@@ -218,3 +232,57 @@ def test_reject_unusable_observations_and_frozen_probes() -> None:
     sim["probe_mode"] = "frozen_chemistry_jv"
     with pytest.raises(ValueError, match="dynamic"):
         joint_aging_residuals(sim, obs, SCALES, through_h=2.0)
+
+
+def test_keep_residual_dimension_when_scans_are_invalid_or_unavailable() -> None:
+    sim, obs = _sample()
+    expected = joint_aging_residuals(sim, obs, SCALES, through_h=2.0)
+    obs["jv_fwd"][0]["valid"] = np.bool_(False)
+    obs["jv_fwd"][1]["valid"] = np.bool_(True)
+    sim["checkpoints"][0]["fwd"]["voc_V"] = None
+    np.testing.assert_array_equal(
+        joint_aging_residuals(sim, obs, SCALES, through_h=2.0), expected
+    )
+    sim["checkpoints"][1]["fwd"]["voc_V"] = None
+    with pytest.raises(ValueError, match="Missing simulated voc_V"):
+        joint_aging_residuals(sim, obs, SCALES, through_h=2.0)
+
+
+def test_zero_parasitics_preserves_native_scan_directions() -> None:
+    def metric(current: float) -> SimpleNamespace:
+        return SimpleNamespace(
+            open_circuit_voltage_V=1.0,
+            short_circuit_current_A_m2=current,
+            fill_factor=0.8,
+            efficiency=0.1,
+        )
+
+    raw = SimpleNamespace(
+        reverse_metrics=metric(150.0),
+        forward_metrics=metric(130.0),
+        hysteresis_index=0.05,
+    )
+    ck = SimpleNamespace(
+        external_circuit=ExternalCircuitProtocol(),
+        dynamic_jv=raw,
+        frozen_jv=SimpleNamespace(metrics=metric(170.0)),
+        external_dynamic_jv=None,
+        external_frozen_jv=None,
+    )
+    frozen, rev, fwd, hi = _probe_metrics(cast(IodineMPPTCheckpoint, ck), dynamic=True)
+    assert [s["jsc_mA_cm2"] for s in (frozen, rev, fwd)] == [17.0, 15.0, 13.0]
+    assert hi == pytest.approx(5.0)
+    ck.dynamic_jv = None
+    with pytest.raises(ValueError, match="Missing dynamic scan"):
+        _probe_metrics(cast(IodineMPPTCheckpoint, ck), dynamic=True)
+    _, rev, fwd, hi = _probe_metrics(cast(IodineMPPTCheckpoint, ck), dynamic=False)
+    assert rev == fwd == frozen and hi is None
+    ck.dynamic_jv = raw
+    ck.external_circuit = ExternalCircuitProtocol(series_resistance_ohm_m2=1e-4)
+    with pytest.raises(ValueError, match="terminal dynamic"):
+        _probe_metrics(cast(IodineMPPTCheckpoint, ck), dynamic=True)
+    ck.external_dynamic_jv = SimpleNamespace(
+        metrics_rev=metric(120.0), metrics_fwd=metric(115.0), hysteresis_index=None
+    )
+    _, rev, fwd, hi = _probe_metrics(cast(IodineMPPTCheckpoint, ck), dynamic=True)
+    assert [rev["jsc_mA_cm2"], fwd["jsc_mA_cm2"], hi] == [12.0, 11.5, None]

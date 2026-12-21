@@ -166,7 +166,11 @@ The time interval is open on the left and closed on the right. The function
 interpolates simulated MPPT values at measured times without extrapolation.
 Each direction needs at least one valid scan in the window. Set the scan
 tolerance from the acquisition timing. The default requires exact timestamps.
-Unmatched, ambiguous and duplicate matches raise an error.
+Unmatched, ambiguous and duplicate matches raise an error. A missing
+simulation metric for a valid measurement also raises an error, keeping the
+residual length fixed across parameter trials. With a lossless connection
+the intrinsic scans already give the terminal values. A connected external
+resistance requires the corresponding circuit-corrected scans.
 
 Specify `vmp_V`, `jmp_mA_cm2`, `voc_V`, `jsc_mA_cm2` and `ff_pct` in
 `scales`. FF is compared in percentage points. Each channel receives one

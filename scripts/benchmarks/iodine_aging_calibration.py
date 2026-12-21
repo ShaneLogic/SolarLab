@@ -7,9 +7,9 @@ efficiency and threshold crossing times are reserved for separate checks.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import math
 from typing import Any, TypeAlias
 
 import numpy as np
@@ -117,7 +117,7 @@ def joint_aging_residuals(
     scans = {}
     for direction in ("rev", "fwd"):
         rows = select(observations[f"jv_{direction}"])
-        if any(not isinstance(row["valid"], bool) for row in rows):
+        if any(not isinstance(row["valid"], (bool, np.bool_)) for row in rows):
             raise ValueError("Scan validity must be a boolean")
         valid = [row for row in rows if row["valid"]]
         indices = _scan_indices(_times(valid), times, scan_tolerance_h)
@@ -134,6 +134,10 @@ def joint_aging_residuals(
                 if np.any((values < 0.0) | (values > 1.0)):
                     raise ValueError("Measured ff must be a fraction")
                 values = 100.0 * values
+            # Excluding incomplete *predictions* would silently change the
+            # least-squares dimension and reward failed trial points.
+            if any(row.get(name) is None for row in predicted):
+                raise ValueError(f"Missing simulated {name} for a valid scan")
             delta = _column(predicted, name) - values
             blocks.append(delta / (scale * math.sqrt(10 * values.size)))
     return np.concatenate(blocks)

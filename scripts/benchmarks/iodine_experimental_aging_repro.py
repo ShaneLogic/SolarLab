@@ -38,6 +38,7 @@ from solarlab.equations.iodine_1d import CompiledIodineDevice1D
 from solarlab.experiments.external_circuit import ExternalCircuitProtocol
 from solarlab.experiments.iodine import (
     IodineExternalCircuitContext,
+    IodineMPPTCheckpoint,
     IodineMPPTProtocol,
     IodineProbeSpec,
     default_aging_bdf_options,
@@ -255,6 +256,45 @@ def _metrics_dict(m: Any) -> dict[str, float | None]:
     }
 
 
+def _probe_metrics(
+    ck: IodineMPPTCheckpoint, *, dynamic: bool
+) -> tuple[dict[str, float | None], dict[str, float | None], dict[str, float | None], float | None]:
+    """Read terminal scans from the external circuit or a lossless connection."""
+    if ck.external_circuit.series_resistance_ohm_m2 > 0 or (
+        ck.external_circuit.shunt_resistance_ohm_m2 is not None
+    ):
+        frozen = ck.external_frozen_jv.branch.metrics if ck.external_frozen_jv else None
+        ext = ck.external_dynamic_jv
+        if dynamic and ext is None:
+            raise ValueError("Missing terminal dynamic scan at a loaded checkpoint")
+        if ext is not None:
+            rev, fwd, hi = ext.metrics_rev, ext.metrics_fwd, ext.hysteresis_index
+        else:
+            rev = fwd = frozen
+            hi = None
+    else:
+        # The solver omits the identity circuit transform at zero parasitics.
+        frozen = ck.frozen_jv.metrics if ck.frozen_jv else None
+        raw = ck.dynamic_jv
+        if dynamic and raw is None:
+            raise ValueError("Missing dynamic scan at a lossless checkpoint")
+        if raw is not None:
+            rev, fwd, hi = raw.reverse_metrics, raw.forward_metrics, raw.hysteresis_index
+        else:
+            rev = fwd = frozen
+            hi = None
+    return (
+        _metrics_dict(frozen),
+        _metrics_dict(rev),
+        _metrics_dict(fwd),
+        None if hi is None else 100.0 * float(hi),
+    )
+
+
+def _display(value: float | None, digits: int) -> str:
+    return "n/a" if value is None else f"{value:.{digits}f}"
+
+
 def _current_git_commit() -> str | None:
     try:
         return (
@@ -408,16 +448,8 @@ def run_recipe_benchmark(
 
     checkpoints_out: list[dict[str, Any]] = []
     for ck in res_main.checkpoints:
-        ef = ck.external_frozen_jv.branch.metrics if ck.external_frozen_jv else None
-        ed = ck.external_dynamic_jv
         diag = ck.diagnostics
-        rev_m = _metrics_dict(ed.metrics_rev if ed else ef)
-        fwd_m = _metrics_dict(ed.metrics_fwd if ed else ef)
-        hi_pct = (
-            None
-            if (ed is None or ed.hysteresis_index is None)
-            else float(ed.hysteresis_index) * 100.0
-        )
+        frozen_m, rev_m, fwd_m, hi_pct = _probe_metrics(ck, dynamic=include_dynamic_jv)
         checkpoints_out.append(
             {
                 "cycle": int(ck.cycle_index),
@@ -441,7 +473,7 @@ def run_recipe_benchmark(
                     if (diag is not None and diag.absorber_summary is not None)
                     else None
                 ),
-                "frozen": _metrics_dict(ef),
+                "frozen": frozen_m,
                 "rev": rev_m,
                 "fwd": fwd_m,
                 "hi_pct": hi_pct,
@@ -479,8 +511,8 @@ def run_recipe_benchmark(
         f"[{mode.upper()} {recipe_key:12s}] wall={wall_s:5.1f}s "
         f"cons={res_main.max_relative_conservation_error:.2e} "
         f"T80={None if t80_h is None else round(t80_h, 1)} | "
-        f"end(Jsc={ce['jsc_mA_cm2']:.2f}, FF={ce['ff_pct']:.1f}%, "
-        f"Voc={ce['voc_V']:.4f}V, PCE={ce['pce_pct']:.2f}%, "
+        f"end(Jsc={_display(ce['jsc_mA_cm2'], 2)}, FF={_display(ce['ff_pct'], 1)}%, "
+        f"Voc={_display(ce['voc_V'], 4)}V, PCE={_display(ce['pce_pct'], 2)}%, "
         f"Geff={checkpoints_out[-1]['g_eff']:.3f})",
         flush=True,
     )
