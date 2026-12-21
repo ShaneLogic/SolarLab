@@ -114,6 +114,68 @@ The executable local recombination extension in the 1D workflow is the
 smallest existing example of this pattern. Broader dynamic defects and
 microscopic charge/event coupling need their own contracts and tests.
 
+## Calibrate an iodine aging benchmark
+
+Use `scripts/benchmarks/iodine_experimental_aging_repro.py` with an external
+YAML or JSON recipe. Under `term3_vacancy_srh_recombination_cgs`, the optional
+`k_S_n_cm4_s` and `k_S_p_cm4_s` entries supply the electron and hole slopes
+at the HTL/absorber interface. Both default to zero. The existing
+`htl_absorber_interface_S0_cm_s` sets both intercepts. A positive slope is
+allowed even with zero intercept. Each slope multiplies the local smooth
+vacancy excess using the recipe's `bulk_threshold_cm3` and `bulk_scale_cm3`.
+The device compiler performs the conversion from cm⁴/s to m⁴/s. The
+[physical equations](contracts/IodineVacancyDynamicsAndMpptContractV2.md)
+are unchanged.
+
+Pair `mppt_main` with the dynamic `checkpoints` from the same protocol.
+`mppt_merged` can include a separate inset run with a different update
+interval. Its existing definition and the reported `t80_mppt_hours` are
+preserved. Run without `--quick` to collect dynamic scans.
+
+Pass one measured trajectory as a mapping of three time-ordered row lists.
+All times are in hours. The current density is positive for delivered power.
+
+| List | Required row keys |
+| --- | --- |
+| `mppt_hourly` | `t_h`, `vmp_V`, `jmp_mA_cm2` |
+| `jv_rev`, `jv_fwd` | `t_h`, Boolean `valid`, and for valid scans `voc_V`, `jsc_mA_cm2`, `ff` (fraction) |
+
+The following function uses the caller's positive scales and time split.
+Use its returned vector in a least-squares objective. Fit only with the
+calibration window and evaluate later measurements after freezing parameters.
+
+```python
+from scripts.benchmarks.iodine_aging_calibration import (
+    AgingScales,
+    joint_aging_residuals,
+)
+
+
+def residuals(payload, measurements, scales, cutoff_h, tolerance_h, end_h=None):
+    return joint_aging_residuals(
+        payload,
+        measurements,
+        AgingScales(**scales),
+        after_h=None if end_h is None else cutoff_h,
+        through_h=cutoff_h if end_h is None else end_h,
+        scan_tolerance_h=tolerance_h,
+    )
+```
+
+The time interval is open on the left and closed on the right. The function
+interpolates simulated MPPT values at measured times without extrapolation.
+Each direction needs at least one valid scan in the window. Set the scan
+tolerance from the acquisition timing. The default requires exact timestamps.
+Unmatched, ambiguous and duplicate matches raise an error.
+
+Specify `vmp_V`, `jmp_mA_cm2`, `voc_V`, `jsc_mA_cm2` and `ff_pct` in
+`scales`. FF is compared in percentage points. Each channel receives one
+fifth of the total weight, split equally across scan directions where
+applicable. Concatenate the device vectors and divide by the square root of
+the device count for an equally weighted comparison. Evaluate power and
+threshold crossings separately. This benchmark retains
+`scientific_qualification=False`.
+
 ## The AIMC branch
 
 AIMC currently contains design and analytic research, not an implemented VMC,

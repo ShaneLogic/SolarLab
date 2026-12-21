@@ -1,0 +1,220 @@
+"""Synthetic tests for the benchmark interface and time-resolved objective."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import numpy as np
+import pytest
+
+from examples.research_1d.iodine_aging import prepare_bitton_tessler_stack
+from scripts.benchmarks.iodine_aging_calibration import (
+    AgingScales,
+    joint_aging_residuals,
+)
+from scripts.benchmarks.iodine_experimental_aging_repro import (
+    _htl_interface_specs,
+    compile_recipe_device,
+)
+from solarlab.contracts import ContractError
+from solarlab.device.compile_iodine_1d import IodineInterfaceVacancySRHSpec
+
+
+def test_old_interface_defaults_and_explicit_zero_are_identical() -> None:
+    params = dict(
+        htl_absorber_interface_S0_cm_s=10.0,
+        bulk_threshold_cm3=1e14,
+        bulk_scale_cm3=1e13,
+    )
+    expected = IodineInterfaceVacancySRHSpec.from_cgs(
+        "htl",
+        "absorber",
+        S_n_0_cm_s=10.0,
+        S_p_0_cm_s=10.0,
+        threshold_cm3=1e14,
+        scale_cm3=1e13,
+    )
+    assert _htl_interface_specs({}) == ()
+    assert _htl_interface_specs(params) == (expected,)
+    params.update(k_S_n_cm4_s=0.0, k_S_p_cm4_s=0.0)
+    assert _htl_interface_specs(params) == (expected,)
+
+
+def test_zero_base_rate_can_have_independent_nonzero_slopes() -> None:
+    (spec,) = _htl_interface_specs(
+        dict(
+            bulk_threshold_cm3=0.0,
+            bulk_scale_cm3=0.0,
+            k_S_n_cm4_s=2e-16,
+            k_S_p_cm4_s=3e-16,
+        )
+    )
+    assert spec.S_n_0_m_s == spec.S_p_0_m_s == 0.0
+    assert spec.k_S_n_m4_s == pytest.approx(2e-24, abs=0)
+    assert spec.k_S_p_m4_s == pytest.approx(3e-24, abs=0)
+
+
+@pytest.mark.parametrize(
+    "key", ["htl_absorber_interface_S0_cm_s", "k_S_n_cm4_s", "k_S_p_cm4_s"]
+)
+@pytest.mark.parametrize("invalid", [-1.0, math.nan, math.inf])
+def test_reject_invalid_interface_inputs(key: str, invalid: float) -> None:
+    with pytest.raises(ContractError):
+        _htl_interface_specs(
+            dict(bulk_threshold_cm3=0.0, bulk_scale_cm3=0.0) | {key: invalid}
+        )
+
+
+def test_recipe_passes_slopes_to_the_compiled_interface_without_bulk_srh() -> None:
+    stack = prepare_bitton_tessler_stack().to_input().editing_data()
+    stack["layers"][0]["id"] = "htl"
+    recipe = dict(
+        initial_device_electronic_stack=stack,
+        term1_mobile_ion_transport_cgs=dict(
+            D_minus_cm2_s=1e-8,
+            D_atom_cm2_s=1e-8,
+            D_mol_cm2_s=1e-9,
+            D_vacancy_cm2_s=5e-9,
+            initial_iodide_cm3=1e18,
+            initial_vacancy_cm3=1e18,
+            vacancy_mobility_scatter_V_s_cm=0.0,
+        ),
+        term2_frenkel_generation_cgs=dict(
+            k_f_s_1=0.0,
+            k_minus_f_cm3_s=0.0,
+            N_lat_cm3=1e22,
+            frenkel_redr_exponent=0.0,
+            frenkel_redr_reference_cm3=1e14,
+        ),
+        term3_vacancy_srh_recombination_cgs=dict(
+            bulk_threshold_cm3=2e16,
+            bulk_scale_cm3=1e14,
+            k_S_n_cm4_s=2e-16,
+            k_S_p_cm4_s=3e-16,
+        ),
+        term4_iodine_oxidation_escape_and_corrosion_Rs=dict(
+            k_a_cm3_s=5e-11,
+            k_b_s_1=3e5,
+            K_diss_cm3=1e8,
+            n_e_star_cm3=1e8,
+            k_g_cm3_s=0.0,
+            htl_left_mol_escape_velocity_m_s=0.0,
+            etl_right_mol_escape_velocity_m_s=0.0,
+        ),
+    )
+    device = compile_recipe_device(recipe)
+    coupling = device.vacancy_coupling
+    assert coupling is not None
+    # Only the absorber node next to the contact is above the threshold.
+    vacancy = np.zeros(len(device.chem_node_indices))
+    vacancy[0] = 1.2e23
+    electron, hole = coupling.effective_interface_velocities_m_s(vacancy)
+    np.testing.assert_allclose(electron, [0.2])
+    np.testing.assert_allclose(hole, [0.3])
+    vacancy[:] = vacancy[::-1].copy()
+    for rate in coupling.effective_interface_velocities_m_s(vacancy):
+        np.testing.assert_allclose(rate, [0.0], atol=1e-14)
+
+
+SCALES = AgingScales(0.1, 2.0, 0.05, 1.0, 5.0)
+
+
+def _sample() -> tuple[dict[str, Any], dict[str, Any]]:
+    check = dict(voc_V=0.95, jsc_mA_cm2=17.0, ff_pct=75.0)
+    observed = dict(voc_V=0.90, jsc_mA_cm2=16.0, ff=0.70, valid=True)
+    sim = dict(
+        probe_mode="both",
+        mppt_main=[
+            dict(t_h=t, v_term_V=0.7 + 0.1 * t, j_term_mA_cm2=14.0) for t in (0.0, 2.0)
+        ],
+        mppt_merged=[],
+        checkpoints=[
+            dict(t_h=t, rev=check.copy(), fwd=check.copy()) for t in (0.0, 2.0)
+        ],
+    )
+    obs = dict(
+        mppt_hourly=[
+            dict(t_h=t, vmp_V=0.6 + 0.1 * t, jmp_mA_cm2=12.0) for t in (0.5, 1.0, 1.5)
+        ],
+        jv_rev=[dict(t_h=t, **observed) for t in (0.0, 2.0)],
+        jv_fwd=[dict(t_h=0.0, valid=False), dict(t_h=2.0, **observed)],
+    )
+    return sim, obs
+
+
+def test_five_equal_weights_and_mask_only_one_direction() -> None:
+    sim, obs = _sample()
+    result = joint_aging_residuals(sim, obs, SCALES, through_h=2.0)
+    # Three MPP samples, two valid reverse scans and one valid forward scan.
+    expected = [1 / math.sqrt(15)] * 6 + [
+        1 / math.sqrt(20),
+        1 / math.sqrt(20),
+        1 / math.sqrt(10),
+    ] * 3
+    np.testing.assert_allclose(result, expected, atol=1.0e-14)
+    assert np.linalg.norm(result) == pytest.approx(1.0)
+
+
+def test_measured_time_window_and_explicit_scan_tolerance() -> None:
+    sim, obs = _sample()
+    obs["mppt_hourly"][1]["vmp_V"] = 10.0
+    obs["jv_rev"][1]["t_h"] = 2.01
+    with pytest.raises(ValueError, match="unique checkpoint"):
+        joint_aging_residuals(sim, obs, SCALES, after_h=1.0, through_h=2.1)
+    result = joint_aging_residuals(
+        sim, obs, SCALES, after_h=1.0, through_h=2.1, scan_tolerance_h=0.02
+    )
+    assert result.size == 8
+    assert np.linalg.norm(result) == pytest.approx(1.0)
+
+
+def test_do_not_count_one_probe_twice_or_match_ambiguous_scans() -> None:
+    sim, obs = _sample()
+    obs["jv_rev"][1]["t_h"] = 0.1
+    for tolerance in (0.2, 2.0):
+        with pytest.raises(ValueError, match="unique checkpoint"):
+            joint_aging_residuals(
+                sim, obs, SCALES, through_h=2.0, scan_tolerance_h=tolerance
+            )
+
+
+def test_no_held_out_values_or_derived_power_in_objective() -> None:
+    sim, obs = _sample()
+    obs["jv_fwd"][0] = dict(obs["jv_rev"][0])
+    before = joint_aging_residuals(sim, obs, SCALES, through_h=1.0)
+    obs["mppt_hourly"][-1]["jmp_mA_cm2"] = 1000.0
+    obs["jv_rev"][-1]["ff"] = float("nan")
+    sim["mppt_main"][0]["pce_pct"] = 1.0e5
+    np.testing.assert_array_equal(
+        joint_aging_residuals(sim, obs, SCALES, through_h=1.0), before
+    )
+
+
+@pytest.mark.parametrize("scale", [0.0, -1.0, math.nan, math.inf])
+def test_reject_invalid_scales(scale: float) -> None:
+    with pytest.raises(ValueError, match="finite and positive"):
+        AgingScales(0.1, scale, 0.1, 1.0, 1.0)
+
+
+def test_reject_unusable_observations_and_frozen_probes() -> None:
+    sim, obs = _sample()
+    for key, value, message in [
+        ("ff", 70.0, "fraction"),
+        ("valid", "False", "boolean"),
+        ("voc_V", math.nan, "finite"),
+        ("t_h", 0.0, "strictly increasing"),
+    ]:
+        sim, obs = _sample()
+        obs["jv_rev"][1][key] = value
+        with pytest.raises(ValueError, match=message):
+            joint_aging_residuals(sim, obs, SCALES, through_h=2.0)
+    sim, obs = _sample()
+    with pytest.raises(ValueError, match="No data"):
+        joint_aging_residuals(sim, obs, SCALES, through_h=1.0)
+    obs["mppt_hourly"][-1]["t_h"] = 3.0
+    with pytest.raises(ValueError, match="beyond"):
+        joint_aging_residuals(sim, obs, SCALES, through_h=3.0)
+    sim["probe_mode"] = "frozen_chemistry_jv"
+    with pytest.raises(ValueError, match="dynamic"):
+        joint_aging_residuals(sim, obs, SCALES, through_h=2.0)

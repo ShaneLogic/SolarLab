@@ -63,6 +63,30 @@ def _as_literal(value: Any, allowed: tuple[str, ...], field_name: str) -> Any:
     return text
 
 
+def _htl_interface_specs(
+    t3: dict[str, Any],
+) -> tuple[IodineInterfaceVacancySRHSpec, ...]:
+    """Bind an optional vacancy response independently of the zero-density rate."""
+    s0 = float(t3.get("htl_absorber_interface_S0_cm_s", 0.0))
+    kn = float(t3.get("k_S_n_cm4_s", 0.0))
+    kp = float(t3.get("k_S_p_cm4_s", 0.0))
+    if s0 == kn == kp == 0.0:
+        return ()
+    # from_cgs validates the rates and converts cm/s and cm^4/s to SI.
+    return (
+        IodineInterfaceVacancySRHSpec.from_cgs(
+            "htl",
+            "absorber",
+            S_n_0_cm_s=s0,
+            S_p_0_cm_s=s0,
+            k_S_n_cm4_s=kn,
+            k_S_p_cm4_s=kp,
+            threshold_cm3=float(t3["bulk_threshold_cm3"]),
+            scale_cm3=float(t3["bulk_scale_cm3"]),
+        ),
+    )
+
+
 def compile_recipe_device(recipe_cfg: dict[str, Any]) -> CompiledIodineDevice1D:
     """Resolve and compile a 1D coupled iodine-vacancy device from recipe config."""
     stack_raw = dict(recipe_cfg["initial_device_electronic_stack"])
@@ -161,22 +185,6 @@ def compile_recipe_device(recipe_cfg: dict[str, Any]) -> CompiledIodineDevice1D:
         vacancy_mobility_scatter_V_s_cm=float(t1["vacancy_mobility_scatter_V_s_cm"]),
     )
 
-    s0_htl = float(t3.get("htl_absorber_interface_S0_cm_s", 0.0))
-    if_specs: tuple[IodineInterfaceVacancySRHSpec, ...] = ()
-    if s0_htl > 0.0:
-        if_specs = (
-            IodineInterfaceVacancySRHSpec.from_cgs(
-                "htl",
-                "absorber",
-                S_n_0_cm_s=s0_htl,
-                S_p_0_cm_s=s0_htl,
-                k_S_n_cm4_s=0.0,
-                k_S_p_cm4_s=0.0,
-                threshold_cm3=float(t3["bulk_threshold_cm3"]),
-                scale_cm3=float(t3["bulk_scale_cm3"]),
-            ),
-        )
-
     chem = IodineChemistryDeclaration(
         layers=(pvk_chem,),
         domain_mode=domain_mode,
@@ -189,7 +197,7 @@ def compile_recipe_device(recipe_cfg: dict[str, Any]) -> CompiledIodineDevice1D:
         initialize_equilibrium_split=False,
         vacancy_mode=vacancy_mode,
         frenkel_lattice_closure=frenkel_lattice,
-        interface_vacancy_srh=if_specs,
+        interface_vacancy_srh=_htl_interface_specs(t3),
     )
     return compile_iodine_device_1d(prepared, chem, intervals_per_layer=intervals)
 
@@ -453,6 +461,8 @@ def run_recipe_benchmark(
         "wall_s": round(wall_s, 2),
         "max_relative_conservation_error": float(res_main.max_relative_conservation_error),
         "t80_mppt_hours": t80_h,
+        "probe_mode": proto_main.probe.mode,
+        "mppt_main": mppt_main,
         "mppt_inset": mppt_inset,
         "mppt_merged": mppt_merged,
         "checkpoints": checkpoints_out,
