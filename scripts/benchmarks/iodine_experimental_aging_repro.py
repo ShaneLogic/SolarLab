@@ -38,7 +38,9 @@ from solarlab.equations.iodine_1d import CompiledIodineDevice1D
 from solarlab.experiments.external_circuit import ExternalCircuitProtocol
 from solarlab.experiments.iodine import (
     IodineExternalCircuitContext,
+    IodineMPPTCheckpoint,
     IodineMPPTProtocol,
+    IodineMPPTResult,
     IodineProbeSpec,
     default_aging_bdf_options,
     run_iodine_mppt_protocol,
@@ -52,7 +54,9 @@ def load_recipe_document(config_path: Path) -> dict[str, Any]:
     raw = config_path.read_text(encoding="utf-8")
     doc = yaml.safe_load(raw)
     if not isinstance(doc, dict) or "recipes" not in doc:
-        raise ValueError(f"Expected mapping with top-level 'recipes' key in {config_path}")
+        raise ValueError(
+            f"Expected mapping with top-level 'recipes' key in {config_path}"
+        )
     return doc
 
 
@@ -61,6 +65,30 @@ def _as_literal(value: Any, allowed: tuple[str, ...], field_name: str) -> Any:
     if text not in allowed:
         raise ValueError(f"Invalid {field_name}={text!r}; expected one of {allowed}")
     return text
+
+
+def _htl_interface_specs(
+    t3: dict[str, Any],
+) -> tuple[IodineInterfaceVacancySRHSpec, ...]:
+    """Bind an optional vacancy response independently of the zero-density rate."""
+    s0 = float(t3.get("htl_absorber_interface_S0_cm_s", 0.0))
+    kn = float(t3.get("k_S_n_cm4_s", 0.0))
+    kp = float(t3.get("k_S_p_cm4_s", 0.0))
+    if s0 == kn == kp == 0.0:
+        return ()
+    # from_cgs validates the rates and converts cm/s and cm^4/s to SI.
+    return (
+        IodineInterfaceVacancySRHSpec.from_cgs(
+            "htl",
+            "absorber",
+            S_n_0_cm_s=s0,
+            S_p_0_cm_s=s0,
+            k_S_n_cm4_s=kn,
+            k_S_p_cm4_s=kp,
+            threshold_cm3=float(t3["bulk_threshold_cm3"]),
+            scale_cm3=float(t3["bulk_scale_cm3"]),
+        ),
+    )
 
 
 def compile_recipe_device(recipe_cfg: dict[str, Any]) -> CompiledIodineDevice1D:
@@ -87,7 +115,9 @@ def compile_recipe_device(recipe_cfg: dict[str, Any]) -> CompiledIodineDevice1D:
         layers_filled.append(layer_copy)
     stack_raw["layers"] = layers_filled
 
-    catalog = DefaultCatalog.from_mapping(load_packaged_default_catalog_mapping("device_only"))
+    catalog = DefaultCatalog.from_mapping(
+        load_packaged_default_catalog_mapping("device_only")
+    )
     prepared = resolve_device(
         DeviceInput.model_validate(stack_raw),
         catalog,
@@ -113,7 +143,9 @@ def compile_recipe_device(recipe_cfg: dict[str, Any]) -> CompiledIodineDevice1D:
     )
     vacancy_mode = cast(
         Literal["static", "mobile"],
-        _as_literal(t1.get("vacancy_mode", "mobile"), ("static", "mobile"), "vacancy_mode"),
+        _as_literal(
+            t1.get("vacancy_mode", "mobile"), ("static", "mobile"), "vacancy_mode"
+        ),
     )
     domain_mode = cast(
         Literal["absorber_blocking", "full_stack_permeable"],
@@ -161,22 +193,6 @@ def compile_recipe_device(recipe_cfg: dict[str, Any]) -> CompiledIodineDevice1D:
         vacancy_mobility_scatter_V_s_cm=float(t1["vacancy_mobility_scatter_V_s_cm"]),
     )
 
-    s0_htl = float(t3.get("htl_absorber_interface_S0_cm_s", 0.0))
-    if_specs: tuple[IodineInterfaceVacancySRHSpec, ...] = ()
-    if s0_htl > 0.0:
-        if_specs = (
-            IodineInterfaceVacancySRHSpec.from_cgs(
-                "htl",
-                "absorber",
-                S_n_0_cm_s=s0_htl,
-                S_p_0_cm_s=s0_htl,
-                k_S_n_cm4_s=0.0,
-                k_S_p_cm4_s=0.0,
-                threshold_cm3=float(t3["bulk_threshold_cm3"]),
-                scale_cm3=float(t3["bulk_scale_cm3"]),
-            ),
-        )
-
     chem = IodineChemistryDeclaration(
         layers=(pvk_chem,),
         domain_mode=domain_mode,
@@ -189,7 +205,7 @@ def compile_recipe_device(recipe_cfg: dict[str, Any]) -> CompiledIodineDevice1D:
         initialize_equilibrium_split=False,
         vacancy_mode=vacancy_mode,
         frenkel_lattice_closure=frenkel_lattice,
-        interface_vacancy_srh=if_specs,
+        interface_vacancy_srh=_htl_interface_specs(t3),
     )
     return compile_iodine_device_1d(prepared, chem, intervals_per_layer=intervals)
 
@@ -236,7 +252,9 @@ def _metrics_dict(m: Any) -> dict[str, float | None]:
     if m is None:
         return {"voc_V": None, "jsc_mA_cm2": None, "ff_pct": None, "pce_pct": None}
     return {
-        "voc_V": None if m.open_circuit_voltage_V is None else float(m.open_circuit_voltage_V),
+        "voc_V": None
+        if m.open_circuit_voltage_V is None
+        else float(m.open_circuit_voltage_V),
         "jsc_mA_cm2": (
             None
             if m.short_circuit_current_A_m2 is None
@@ -245,6 +263,54 @@ def _metrics_dict(m: Any) -> dict[str, float | None]:
         "ff_pct": None if m.fill_factor is None else float(m.fill_factor) * 100.0,
         "pce_pct": None if m.efficiency is None else float(m.efficiency) * 100.0,
     }
+
+
+def _probe_metrics(
+    ck: IodineMPPTCheckpoint, *, dynamic: bool
+) -> tuple[
+    dict[str, float | None],
+    dict[str, float | None],
+    dict[str, float | None],
+    float | None,
+]:
+    """Read terminal scans from the external circuit or a lossless connection."""
+    if ck.external_circuit.series_resistance_ohm_m2 > 0 or (
+        ck.external_circuit.shunt_resistance_ohm_m2 is not None
+    ):
+        frozen = ck.external_frozen_jv.branch.metrics if ck.external_frozen_jv else None
+        ext = ck.external_dynamic_jv
+        if dynamic and ext is None:
+            raise ValueError("Missing terminal dynamic scan at a loaded checkpoint")
+        if ext is not None:
+            rev, fwd, hi = ext.metrics_rev, ext.metrics_fwd, ext.hysteresis_index
+        else:
+            rev = fwd = frozen
+            hi = None
+    else:
+        # The solver omits the identity circuit transform at zero parasitics.
+        frozen = ck.frozen_jv.metrics if ck.frozen_jv else None
+        raw = ck.dynamic_jv
+        if dynamic and raw is None:
+            raise ValueError("Missing dynamic scan at a lossless checkpoint")
+        if raw is not None:
+            rev, fwd, hi = (
+                raw.reverse_metrics,
+                raw.forward_metrics,
+                raw.hysteresis_index,
+            )
+        else:
+            rev = fwd = frozen
+            hi = None
+    return (
+        _metrics_dict(frozen),
+        _metrics_dict(rev),
+        _metrics_dict(fwd),
+        None if hi is None else 100.0 * float(hi),
+    )
+
+
+def _display(value: float | None, digits: int) -> str:
+    return "n/a" if value is None else f"{value:.{digits}f}"
 
 
 def _current_git_commit() -> str | None:
@@ -271,6 +337,116 @@ def _compute_t80_hours(mppt_series: list[dict[str, Any]]) -> float | None:
             tb = float(mppt_series[i]["t_h"])
             return float(ta + (y0 - 0.80) / max(y0 - y1, 1.0e-12) * (tb - ta))
     return None
+
+
+def _serialize_mppt_points(res: IodineMPPTResult) -> list[dict[str, Any]]:
+    inv0 = float(res.reference_iodine_inventory_m2)
+    p0 = float(res.mppt_points[0].efficiency) * 100.0
+    rows: list[dict[str, Any]] = []
+    for pt in res.mppt_points:
+        pce = float(pt.efficiency) * 100.0
+        l_i = (
+            float(pt.cumulative_escaped_iodine_atoms_m2)
+            + float(pt.cumulative_immobilized_iodine_atoms_m2)
+        ) / inv0
+        rows.append(
+            {
+                "t_h": float(pt.time_s) / 3600.0,
+                "g_eff": float(pt.generation_scale),
+                "rs_ohm_cm2": float(pt.series_resistance_ohm_m2) * 1.0e4,
+                "rsh_ohm_cm2": (
+                    None
+                    if pt.shunt_resistance_ohm_m2 is None
+                    else float(pt.shunt_resistance_ohm_m2) * 1.0e4
+                ),
+                "power_W_m2": float(pt.power_W_m2),
+                "v_junc_V": float(pt.junction_voltage_V),
+                "v_term_V": float(pt.terminal_voltage_V),
+                "j_term_mA_cm2": float(pt.terminal_current_A_m2) * 0.1,
+                "pce_pct": pce,
+                "norm_pmax": pce / p0 if p0 > 0.0 else 0.0,
+                "fractional_iodine_loss": l_i,
+            }
+        )
+    return rows
+
+
+def serialize_aging_result(
+    result: IodineMPPTResult, protocol: IodineMPPTProtocol
+) -> dict[str, Any]:
+    """Collect terminal MPPT and probe observations from one completed protocol.
+
+    Caller-defined generation and circuit laws have already been applied by
+    the solver. This adapter never re-evaluates them or combines trajectories.
+    """
+    if not result.completed or not result.mppt_points:
+        raise ValueError("A complete MPPT trajectory is required")
+    if result.protocol_sha256 != protocol.sha256:
+        raise ValueError("Result and protocol fingerprints differ")
+    if len(result.checkpoints) != protocol.n_cycles + 1:
+        raise ValueError("Incomplete set of cycle checkpoints")
+    if not math.isclose(
+        result.mppt_points[-1].time_s, protocol.total_duration_s, abs_tol=1e-7
+    ):
+        raise ValueError("MPPT trajectory ends outside the requested duration")
+    inv0 = float(result.reference_iodine_inventory_m2)
+    if not math.isfinite(inv0) or inv0 <= 0:
+        raise ValueError("Expected a positive reference iodine inventory")
+    dynamic = protocol.probe.mode in ("both", "dynamic_jv_scan")
+    checkpoints_out: list[dict[str, Any]] = []
+    for ck in result.checkpoints:
+        diag = ck.diagnostics
+        frozen_m, rev_m, fwd_m, hi_pct = _probe_metrics(ck, dynamic=dynamic)
+        checkpoints_out.append(
+            {
+                "cycle": int(ck.cycle_index),
+                "t_h": float(ck.time_s) / 3600.0,
+                "g_eff": float(ck.generation_scale),
+                "rs_ohm_cm2": float(ck.external_circuit.series_resistance_ohm_m2)
+                * 1.0e4,
+                "rsh_ohm_cm2": (
+                    None
+                    if ck.external_circuit.shunt_resistance_ohm_m2 is None
+                    else float(ck.external_circuit.shunt_resistance_ohm_m2) * 1.0e4
+                ),
+                "fractional_iodine_loss": (
+                    float(ck.cumulative_escaped_iodine_atoms_m2)
+                    + float(ck.cumulative_immobilized_iodine_atoms_m2)
+                )
+                / inv0,
+                "vacancy_inventory_ratio": float(
+                    ck.state.total_vacancy_inventory_m2 or 0.0
+                )
+                / inv0,
+                "ld_over_d": (
+                    float(diag.absorber_summary.diffusion_length_ratio)
+                    if (diag is not None and diag.absorber_summary is not None)
+                    else None
+                ),
+                "ldrift_over_d": (
+                    float(diag.absorber_summary.drift_length_ratio)
+                    if (diag is not None and diag.absorber_summary is not None)
+                    else None
+                ),
+                "frozen": frozen_m,
+                "rev": rev_m,
+                "fwd": fwd_m,
+                "hi_pct": hi_pct,
+                "rel_cons_err": abs(float(ck.conservation_residual_m2)) / inv0,
+            }
+        )
+
+    return {
+        "scientific_qualification": False,
+        "device_sha256": result.device_sha256,
+        "protocol_sha256": result.protocol_sha256,
+        "probe_mode": protocol.probe.mode,
+        "max_relative_conservation_error": float(
+            result.max_relative_conservation_error
+        ),
+        "mppt_main": _serialize_mppt_points(result),
+        "checkpoints": checkpoints_out,
+    }
 
 
 def run_recipe_benchmark(
@@ -308,7 +484,9 @@ def run_recipe_benchmark(
     )
 
     total_h = float(
-        proto_cfg["total_aging_h"] if total_hours_override is None else total_hours_override
+        proto_cfg["total_aging_h"]
+        if total_hours_override is None
+        else total_hours_override
     )
     cycle_h = min(float(proto_cfg["jv_cycle_h"]), total_h)
     n_cycles = max(1, int(round(total_h / cycle_h)))
@@ -347,33 +525,9 @@ def run_recipe_benchmark(
         collect_diagnostics=True,
     )
     res_main = run_iodine_mppt_protocol(dev, proto_main)
-    inv0 = float(res_main.reference_iodine_inventory_m2)
-
-    def _serialize_mppt_points(res: Any) -> list[dict[str, Any]]:
-        p0 = float(res.mppt_points[0].efficiency) * 100.0
-        rows: list[dict[str, Any]] = []
-        for pt in res.mppt_points:
-            pce = float(pt.efficiency) * 100.0
-            l_i = (
-                float(pt.cumulative_escaped_iodine_atoms_m2)
-                + float(pt.cumulative_immobilized_iodine_atoms_m2)
-            ) / inv0
-            rows.append(
-                {
-                    "t_h": float(pt.time_s) / 3600.0,
-                    "g_eff": float(pt.generation_scale),
-                    "rs_ohm_cm2": float(pt.series_resistance_ohm_m2) * 1.0e4,
-                    "v_junc_V": float(pt.junction_voltage_V),
-                    "v_term_V": float(pt.terminal_voltage_V),
-                    "j_term_mA_cm2": float(pt.terminal_current_A_m2) * 0.1,
-                    "pce_pct": pce,
-                    "norm_pmax": pce / p0 if p0 > 0.0 else 0.0,
-                    "fractional_iodine_loss": l_i,
-                }
-            )
-        return rows
-
-    mppt_main = _serialize_mppt_points(res_main)
+    observables = serialize_aging_result(res_main, proto_main)
+    mppt_main = observables["mppt_main"]
+    checkpoints_out = observables["checkpoints"]
     inset_h = min(100.0, total_h)
     if include_inset and early_step_h < late_step_h and inset_h > early_step_h:
         proto_inset = IodineMPPTProtocol(
@@ -393,69 +547,24 @@ def run_recipe_benchmark(
         )
         res_inset = run_iodine_mppt_protocol(dev, proto_inset)
         mppt_inset = _serialize_mppt_points(res_inset)
-        mppt_merged = mppt_inset + [pt for pt in mppt_main if pt["t_h"] > inset_h + 1.0e-6]
+        mppt_merged = mppt_inset + [
+            pt for pt in mppt_main if pt["t_h"] > inset_h + 1.0e-6
+        ]
     else:
         mppt_inset = [pt for pt in mppt_main if pt["t_h"] <= 100.0 + 1.0e-6]
         mppt_merged = mppt_main
 
-    checkpoints_out: list[dict[str, Any]] = []
-    for ck in res_main.checkpoints:
-        ef = ck.external_frozen_jv.branch.metrics if ck.external_frozen_jv else None
-        ed = ck.external_dynamic_jv
-        diag = ck.diagnostics
-        rev_m = _metrics_dict(ed.metrics_rev if ed else ef)
-        fwd_m = _metrics_dict(ed.metrics_fwd if ed else ef)
-        hi_pct = (
-            None
-            if (ed is None or ed.hysteresis_index is None)
-            else float(ed.hysteresis_index) * 100.0
-        )
-        checkpoints_out.append(
-            {
-                "cycle": int(ck.cycle_index),
-                "t_h": float(ck.time_s) / 3600.0,
-                "g_eff": float(ck.generation_scale),
-                "rs_ohm_cm2": float(ck.external_circuit.series_resistance_ohm_m2) * 1.0e4,
-                "fractional_iodine_loss": (
-                    float(ck.cumulative_escaped_iodine_atoms_m2)
-                    + float(ck.cumulative_immobilized_iodine_atoms_m2)
-                )
-                / inv0,
-                "vacancy_inventory_ratio": float(ck.state.total_vacancy_inventory_m2 or 0.0)
-                / inv0,
-                "ld_over_d": (
-                    float(diag.absorber_summary.diffusion_length_ratio)
-                    if (diag is not None and diag.absorber_summary is not None)
-                    else None
-                ),
-                "ldrift_over_d": (
-                    float(diag.absorber_summary.drift_length_ratio)
-                    if (diag is not None and diag.absorber_summary is not None)
-                    else None
-                ),
-                "frozen": _metrics_dict(ef),
-                "rev": rev_m,
-                "fwd": fwd_m,
-                "hi_pct": hi_pct,
-                "rel_cons_err": abs(float(ck.conservation_residual_m2)) / inv0,
-            }
-        )
-
     wall_s = time.perf_counter() - t0_wall
     t80_h = _compute_t80_hours(mppt_merged)
     payload: dict[str, Any] = {
-        "scientific_qualification": False,
+        **observables,
         "git_commit": _current_git_commit(),
         "recipe": recipe_key,
         "mode": "state_coupled_geff_and_rs" if use_geff else "constant_optics_rs",
-        "device_sha256": dev.identity,
-        "protocol_sha256": proto_main.sha256,
         "wall_s": round(wall_s, 2),
-        "max_relative_conservation_error": float(res_main.max_relative_conservation_error),
         "t80_mppt_hours": t80_h,
         "mppt_inset": mppt_inset,
         "mppt_merged": mppt_merged,
-        "checkpoints": checkpoints_out,
     }
 
     if output_dir is not None:
@@ -469,8 +578,8 @@ def run_recipe_benchmark(
         f"[{mode.upper()} {recipe_key:12s}] wall={wall_s:5.1f}s "
         f"cons={res_main.max_relative_conservation_error:.2e} "
         f"T80={None if t80_h is None else round(t80_h, 1)} | "
-        f"end(Jsc={ce['jsc_mA_cm2']:.2f}, FF={ce['ff_pct']:.1f}%, "
-        f"Voc={ce['voc_V']:.4f}V, PCE={ce['pce_pct']:.2f}%, "
+        f"end(Jsc={_display(ce['jsc_mA_cm2'], 2)}, FF={_display(ce['ff_pct'], 1)}%, "
+        f"Voc={_display(ce['voc_V'], 4)}V, PCE={_display(ce['pce_pct'], 2)}%, "
         f"Geff={checkpoints_out[-1]['g_eff']:.3f})",
         flush=True,
     )
